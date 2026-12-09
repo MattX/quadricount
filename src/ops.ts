@@ -154,7 +154,14 @@ export const OPS = {
       description: expenseFields.description.optional(),
       amount: amount.optional(),
       currency: expenseFields.currency,
-      fx_rate: expenseFields.fx_rate,
+      fx_rate: z
+        .number()
+        .positive()
+        .nullable()
+        .optional()
+        .describe(
+          "Units of group currency per 1 unit of `currency`. Omitted: a rate you set earlier is kept while the currency stays the same, and an ECB rate follows the expense date. null: use the ECB rate for the expense date.",
+        ),
       paid_by: memberRef.optional().describe("Who paid; for a transfer, who sent the money"),
       to: memberRef.optional().describe("Transfers only: who received the money"),
       split: split.optional().describe("Expenses only. How the cost is shared."),

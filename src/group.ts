@@ -602,7 +602,8 @@ export class GroupDO extends DurableObject<Env> {
       description?: string;
       amount?: string | number;
       currency?: string;
-      fx_rate?: number;
+      /** null: use the ECB rate, dropping a manual one. */
+      fx_rate?: number | null;
       paid_by?: string;
       /** Transfers only: who received the money. */
       to?: string;
@@ -634,10 +635,17 @@ export class GroupDO extends DurableObject<Env> {
     let fx_rate = 1;
     let fx_source = "same";
     if (cur !== base) {
+      // A manual rate is part of the expense: it stays until the currency changes or the
+      // caller replaces or clears it. An ECB rate is the rate for the date, so it follows it.
       if (input.fx_rate) {
         fx_rate = input.fx_rate;
         fx_source = "manual";
-      } else if (prev && prev.currency === cur && prev.date === date) {
+      } else if (
+        input.fx_rate !== null &&
+        prev &&
+        prev.currency === cur &&
+        (prev.fx_source === "manual" || prev.date === date)
+      ) {
         fx_rate = prev.fx_rate;
         fx_source = prev.fx_source;
       } else {

@@ -172,6 +172,12 @@ R=$(api POST /api/expenses '{"description":"x","amount":"5","paid_by":"Bob","to"
 expect "unknown fields are rejected, not silently ignored" '.error | test("Unrecognized key.*to")' "$R"
 R=$(api POST /api/expenses '{"description":"Snack","amount":"3.50","currency":"USD","fx_rate":1.15,"paid_by":"Bob","dry_run":true}')
 expect "USD 3.50 at 1.15 converts to exactly EUR 4.03" '.result.amount_in_group_currency == "4.03"' "$R"
+R=$(api POST /api/expenses '{"description":"Museum","amount":"12","currency":"USD","fx_rate":1.25,"paid_by":"Bob","date":"2026-03-02"}')
+MUS=$(echo "$R" | jq -r .id)
+R=$(api PATCH "/api/expenses/$MUS" '{"date":"2026-03-09"}')
+expect "a manual rate is kept when only the date changes" '.amount_in_group_currency == "15.00" and .fx_source == "manual"' "$R"
+R=$(api PATCH "/api/expenses/$MUS" '{"fx_rate":null}')
+expect "fx_rate null switches back to the ECB rate" '.fx_source == "ecb" and .fx_rate != 1.25' "$R"
 
 echo "Revocation & live updates"
 node --input-type=module -e '

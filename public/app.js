@@ -666,7 +666,11 @@ function expenseArgs(form, isEdit, kind) {
     notes: form.notes.value.trim() || (isEdit ? null : undefined),
   };
   if (form.description) args.description = form.description.value.trim();
-  if (cur !== g.currency && form.fx_rate.value) args.fx_rate = Number(form.fx_rate.value.replace(",", "."));
+  if (cur !== g.currency) {
+    // On an edit, an empty rate field means "use the ECB rate" (null), dropping a manual rate.
+    const rate = form.fx_rate.value.trim().replace(",", ".");
+    args.fx_rate = rate ? Number(rate) : isEdit ? null : undefined;
+  }
   if (form.mode) {
     const mode = form.mode.value;
     const ids = [...form.querySelectorAll("[name=in]:checked")].map((c) => c.value);
@@ -688,9 +692,19 @@ function expenseArgs(form, isEdit, kind) {
  * An edit sends only the fields the user changed, compared with the form as it was opened.
  * The form shows the server's copy, which may be behind writes still in the outbox; sending
  * every field would quietly revert those when this edit syncs after them.
+ *
+ * Amount, currency, rate and exact split amounts only mean something together (12.00 of
+ * which currency, at which rate), so if any of them changed, all of them are sent.
  */
-const edited = (args, opened) =>
-  Object.fromEntries(Object.entries(args).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(opened[k])));
+function edited(args, opened) {
+  const differs = (k) => JSON.stringify(args[k]) !== JSON.stringify(opened[k]);
+  const money = ["amount", "currency", "fx_rate", ...(args.split?.mode === "exact" ? ["split"] : [])];
+  const moneyChanged = money.some(differs);
+  return Object.fromEntries(
+    // A null rate (use ECB) is sent only when the user cleared a manual rate.
+    Object.entries(args).filter(([k]) => differs(k) || (moneyChanged && money.includes(k) && args[k] != null)),
+  );
+}
 
 async function saveExpense() {
   const form = $("#expense-form");
