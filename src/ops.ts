@@ -183,6 +183,12 @@ export const OPS = {
       fx_rate: expenseFields.fx_rate,
       date: date.optional(),
       description: z.string().max(200).optional(),
+      expect_balances: z
+        .record(z.string(), amount)
+        .optional()
+        .describe(
+          "Only record it if these members' balances (member id or name -> amount in the group currency) are still exactly these; otherwise fail with 409. Each settle_up suggestion comes with its own, so a suggestion acted on twice (by two people, say) is recorded once.",
+        ),
       idempotency_key: idempotencyKey,
     }),
     write: true,

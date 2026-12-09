@@ -42,9 +42,10 @@ export async function send<N extends OpName>(
     signal: AbortSignal.timeout(20_000), // a hung request would hold up the outbox
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data.error || res.statusText);
+  // Refusals carry a version too: a write refused because the group moved on (409) shows it.
   const version = Number(res.headers.get("X-Group-Version"));
   sawVersion(groupOf(token), version);
+  if (!res.ok) throw new ApiError(res.status, data.error || res.statusText);
   return { data, version };
 }
 

@@ -67,7 +67,13 @@ export interface Balances {
 
 export interface SettleUp {
   currency: string;
-  transfers: { from: Ref; to: Ref; amount: string }[];
+  transfers: {
+    from: Ref;
+    to: Ref;
+    amount: string;
+    /** The two members' balances this suggestion is based on: pass them to add_transfer. */
+    expect_balances: Record<string, string>;
+  }[];
   hint: string;
 }
 

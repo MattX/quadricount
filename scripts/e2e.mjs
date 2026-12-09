@@ -15,6 +15,8 @@ const browser = await chromium.launch({
 const ctx = await browser.newContext({ locale: "en-US" });
 const page = await ctx.newPage();
 const errors = [];
+// Requests the tests make fail on purpose log errors too.
+const tolerated = ["ERR_INTERNET_DISCONNECTED", "/api/ws-ticket"];
 page.on("pageerror", (e) => errors.push(String(e)));
 page.on("console", (m) => m.type() === "error" && errors.push(`${m.text()} (${m.location().url})`));
 page.on("dialog", (d) => (d.type() === "prompt" ? d.accept("Chloe B") : d.accept()));
@@ -255,6 +257,69 @@ await step("a change made before the live connection opens shows up, even if the
   await page.unroute("**/api/ws-ticket");
 });
 
+/** Wait until a page shows the server's current settle-up suggestions. */
+async function suggestionsMatch(p) {
+  const want = (await api("settle_up", {})).transfers.map((t) => `${t.from.name} pays ${t.to.name} ${t.amount}`);
+  const shown = () =>
+    p.locator(".settle").evaluateAll((rows) =>
+      rows.map((r) => `${r.children[0].textContent.replace(" · waiting to sync", "")} ${r.children[1].textContent.replace(/[^\d.]/g, "")}`),
+    );
+  for (let i = 0; JSON.stringify(await shown()) !== JSON.stringify(want); i++) {
+    assert.ok(i < 100, `suggestions shown ${JSON.stringify(await shown())}, server has ${JSON.stringify(want)}`);
+    await p.waitForTimeout(100);
+  }
+}
+
+await step("two devices paying the same suggestion record it once", async () => {
+  await api("add_expense", { description: "Boat", amount: "24", paid_by: "Bob" });
+  // Another device, with no live updates, so it keeps showing the suggestion.
+  const ctx2 = await browser.newContext({ locale: "en-US" });
+  const page2 = await ctx2.newPage();
+  page2.on("dialog", (d) => d.accept());
+  await page2.route("**/api/ws-ticket", (r) => r.fulfill({ status: 503, body: "{}" }));
+  await page2.goto(`${BASE}/#/g/${encodeURIComponent(token)}/balances`);
+  const first = page2.locator(".settle").first();
+  await first.waitFor();
+  const amount = await first.locator(".num").textContent();
+  const [t] = (await api("settle_up", {})).transfers;
+  assert.ok(amount.includes(t.amount), "the device shows the same first suggestion");
+  const before = (await api("list_expenses", { kind: "transfer" })).total;
+  // Someone records it first (here an agent, with the suggestion's expect_balances)...
+  const args = { from: t.from.id, to: t.to.id, amount: t.amount, expect_balances: t.expect_balances };
+  assert.ok((await api("add_transfer", args)).id);
+  // ...then the other device taps the same suggestion: refused, and its view refreshes.
+  await first.getByRole("button", { name: "Mark paid" }).click();
+  await page2.locator("#toast", { hasText: "the group changed since this was suggested" }).waitFor();
+  await suggestionsMatch(page2);
+  assert.equal((await api("list_expenses", { kind: "transfer" })).total, before + 1);
+  assert.match((await api("add_transfer", args)).error, /balance is now/);
+  await ctx2.close();
+});
+
+await step("settle-up recovers from a failed refresh when the live connection comes back", async () => {
+  let socket;
+  await page.routeWebSocket(/\/api\/ws\?/, (ws) => {
+    ws.connectToServer();
+    socket = ws;
+  });
+  await page.reload();
+  await page.click(".tabs a:has-text('Balances')");
+  await page.locator(".settle").first().waitFor();
+  // A change is announced, and the settle-up refresh it causes is lost.
+  tolerated.push("/api/rpc/settle_up");
+  await page.route("**/api/rpc/settle_up", (r) => r.abort(), { times: 1 });
+  const dropped = page.waitForEvent("requestfailed", (r) => r.url().includes("settle_up"));
+  await api("add_expense", { description: "Ferry", amount: "17", paid_by: "Alice" });
+  await dropped;
+  // The live connection drops and comes back, announcing the version again.
+  const reconnected = page.waitForEvent("websocket");
+  await socket.close();
+  await reconnected;
+  await suggestionsMatch(page);
+  assert.equal(await page.locator(".settle button:disabled").count(), 0, "fresh suggestions are actionable");
+  await page.click(".tabs a:has-text('Expenses')");
+});
+
 await step("delete from the sheet", async () => {
   await page.locator(".row", { hasText: "Croissants" }).click();
   await sheet().getByRole("button", { name: "Delete" }).click();
@@ -270,10 +335,8 @@ await step("home lists the group with my balance; reopening restores the view", 
   await page.locator(".row .title", { hasText: "Fuel" }).waitFor();
 });
 
-// The offline steps make the browser log their failed requests, and the steps without live
-// updates their refused tickets; anything else is a bug.
 assert.deepEqual(
-  errors.filter((e) => !e.includes("ERR_INTERNET_DISCONNECTED") && !e.includes("/api/ws-ticket")),
+  errors.filter((e) => !tolerated.some((t) => e.includes(t))),
   [],
   "console errors",
 );

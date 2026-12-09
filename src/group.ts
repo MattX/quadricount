@@ -17,15 +17,15 @@ import {
   type SplitRow,
   type WriteContext,
 } from "./model.ts";
-import { MoneyError, formatAmount, minorUnits, settle } from "./money.ts";
+import { MoneyError, formatAmount, minorUnits, parseAmount, settle } from "./money.ts";
 import { OPS, isOp, type OpArgs, type OpName } from "./ops.ts";
 import { now } from "./time.ts";
 import { hashSecret, newId, newSecret } from "./tokens.ts";
 
+/** `version`: the group's version (its latest log seq) that the result reflects. */
 export type Result<T = unknown> =
-  /** `version`: the group's version (its latest log seq) that `data` reflects. */
   | { ok: true; data: T; version?: number }
-  | { ok: false; status: number; error: string; details?: unknown };
+  | { ok: false; status: number; error: string; details?: unknown; version?: number };
 
 export interface CallOptions {
   idempotencyKey?: string;
@@ -172,13 +172,17 @@ export class GroupDO extends DurableObject<Env> {
   /**
    * Run one operation on behalf of the holder of `secret`. The result carries the version
    * of the group it reflects: for a read, the state it read; for a write, the state that
-   * includes it. Clients compare versions to tell whether what they show is current.
+   * includes it; for a refused write, the state it was refused against (so a client acting
+   * on old data learns that it is). Clients compare versions to tell whether what they show
+   * is current. Only callers who authenticated get one.
    */
   async call(secret: string, opName: string, raw: unknown, opts: CallOptions = {}): Promise<Result> {
-    let version = 0;
+    let version: number | undefined;
+    let authenticated = false;
     const r = await this.guard(async () => {
       if (!this.initialized) throw new ApiError(404, "Group not found");
       const token = await this.authenticate(secret);
+      authenticated = true;
       if (!isOp(opName)) throw new ApiError(404, `Unknown operation "${opName}"`);
       const def = OPS[opName];
       if (def.ownerOnly && token.role !== "share") {
@@ -245,7 +249,8 @@ export class GroupDO extends DurableObject<Env> {
       }
       return data;
     });
-    return r.ok ? { ...r, version } : r;
+    if (r.ok) return { ...r, version };
+    return authenticated ? { ...r, version: this.version() } : r;
   }
 
   /**
@@ -665,6 +670,22 @@ export class GroupDO extends DurableObject<Env> {
       const all = this.members();
       const from = resolveMember(args.from, all);
       const to = resolveMember(args.to, all);
+      if (args.expect_balances) {
+        // Checked in the same transaction as the write: of two people paying the same
+        // suggestion at once, only the first is recorded.
+        const base = this.base;
+        const current = new Map(this.balances().map((b) => [b.id, b.balance]));
+        for (const [ref, expected] of Object.entries(args.expect_balances)) {
+          const m = resolveMember(ref, all);
+          const now = current.get(m.id) ?? 0;
+          if (now !== parseAmount(expected, base)) {
+            throw new ApiError(
+              409,
+              `${m.name}'s balance is now ${formatAmount(now, base)} ${base}, not ${expected}: the group changed since this was suggested (maybe someone already recorded it). Check settle_up again.`,
+            );
+          }
+        }
+      }
       const snap = buildExpense(
         {
           kind: "transfer",
@@ -701,6 +722,7 @@ export class GroupDO extends DurableObject<Env> {
       const base = this.base;
       const bal = this.balances();
       const names = new Map(bal.map((b) => [b.id, b.name]));
+      const balance = new Map(bal.map((b) => [b.id, formatAmount(b.balance, base)]));
       const transfers = settle(Object.fromEntries(bal.map((b) => [b.id, b.balance])));
       return {
         currency: base,
@@ -709,9 +731,10 @@ export class GroupDO extends DurableObject<Env> {
           from: { id: t.from, name: names.get(t.from)! },
           to: { id: t.to, name: names.get(t.to)! },
           amount: formatAmount(t.amount, base),
+          expect_balances: { [t.from]: balance.get(t.from)!, [t.to]: balance.get(t.to)! },
         })),
         hint: transfers.length
-          ? "Record each one with add_transfer once the money has been sent."
+          ? "Record each one with add_transfer once the money has been sent, passing its expect_balances so it can't be recorded twice."
           : "Everyone is settled up.",
       };
     },

@@ -51,7 +51,9 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
             const record = () =>
               run(async () => {
                 if (!confirm(`Record that ${label}?`)) return;
-                await write(token, "add_transfer", { from: t.from.id, to: t.to.id, amount: t.amount }, label);
+                // Refused (409) if the balances changed since: someone else may have recorded it.
+                const args = { from: t.from.id, to: t.to.id, amount: t.amount, expect_balances: t.expect_balances };
+                await write(token, "add_transfer", args, label);
               });
             const waiting = isUnseen(t.from.id, t.to.id);
             return (

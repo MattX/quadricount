@@ -1,12 +1,13 @@
 // Server data, through TanStack Query. Every key starts with ["g", <group id>], and every
-// result carries the group version it reflects (versions.ts). When a newer version is heard
-// of (a response, a live update, a write going through), the group's queries holding older
-// data refetch; a response that arrives older than the newest known version is fetched again.
+// result carries the group version it reflects (versions.ts). Whenever a version is heard
+// (a response, a live update, a write going through), the group's queries holding data older
+// than the newest known version refetch, including ones whose last refetch failed; a
+// response that arrives older than the newest known version is fetched again.
 import { QueryClient, useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import type { OpResult } from "../src/api-types.ts";
 import type { OpInput, OpName } from "../src/ops.ts";
 import { groupOf, read, type Versioned } from "./api.ts";
-import { knownVersion, onNewVersion, useKnownVersion } from "./versions.ts";
+import { knownVersion, onVersion, useKnownVersion } from "./versions.ts";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -18,7 +19,7 @@ export const queryClient = new QueryClient({
   },
 });
 
-onNewVersion((group, version) =>
+onVersion((group, version) =>
   queryClient.invalidateQueries({
     queryKey: ["g", group],
     // A query that is fetching checks its own answer against the newest version (below);
