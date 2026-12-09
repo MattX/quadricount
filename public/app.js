@@ -552,6 +552,9 @@ function ago(iso) {
 
 // ---------- expense sheet ----------
 
+/** The edit form's arguments when it was opened, to send only what changed (see edited). */
+let openedArgs = null;
+
 async function openExpense(id) {
   const g = view.data.group;
   const active = g.members.filter((m) => !m.archived);
@@ -609,6 +612,7 @@ async function openExpense(id) {
     </form>`;
   sheet.dataset.id = id ?? "";
   sheet.dataset.kind = e?.kind ?? "expense";
+  openedArgs = e ? (expenseArgs($("#expense-form"), true, e.kind).args ?? {}) : null;
   updatePreview();
   sheet.showModal();
 }
@@ -650,25 +654,23 @@ function updatePreview() {
   parts.forEach((p, i) => (on[i].querySelector(".preview").textContent = approx + fmt(fromMinor(p, cur), cur)));
 }
 
-async function saveExpense() {
-  const form = $("#expense-form");
-  const sheet = $("#sheet");
+/** The expense form's contents as operation arguments, or an error message. */
+function expenseArgs(form, isEdit, kind) {
   const g = view.data.group;
-  const id = sheet.dataset.id;
   const cur = form.currency.value.toUpperCase();
   const args = {
     amount: form.amount.value.trim().replace(",", "."),
     currency: cur,
     paid_by: form.paid_by.value,
     date: form.date.value,
-    notes: form.notes.value.trim() || (id ? null : undefined),
+    notes: form.notes.value.trim() || (isEdit ? null : undefined),
   };
   if (form.description) args.description = form.description.value.trim();
   if (cur !== g.currency && form.fx_rate.value) args.fx_rate = Number(form.fx_rate.value.replace(",", "."));
   if (form.mode) {
     const mode = form.mode.value;
     const ids = [...form.querySelectorAll("[name=in]:checked")].map((c) => c.value);
-    if (!ids.length) return toast("Pick at least one person to split with");
+    if (!ids.length) return { error: "Pick at least one person to split with" };
     const val = (mid) => form[`w_${mid}`].value.trim().replace(",", ".");
     args.split =
       mode === "equal"
@@ -676,12 +678,32 @@ async function saveExpense() {
         : mode === "shares"
           ? { mode, shares: Object.fromEntries(ids.map((m) => [m, Number(val(m) || 1)])) }
           : { mode, amounts: Object.fromEntries(ids.map((m) => [m, val(m) || "0"])) };
-  } else if (sheet.dataset.kind === "transfer") {
+  } else if (kind === "transfer") {
     args.to = form.to.value;
   }
+  return { args };
+}
+
+/**
+ * An edit sends only the fields the user changed, compared with the form as it was opened.
+ * The form shows the server's copy, which may be behind writes still in the outbox; sending
+ * every field would quietly revert those when this edit syncs after them.
+ */
+const edited = (args, opened) =>
+  Object.fromEntries(Object.entries(args).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(opened[k])));
+
+async function saveExpense() {
+  const form = $("#expense-form");
+  const sheet = $("#sheet");
+  const id = sheet.dataset.id;
+  const { args, error } = expenseArgs(form, !!id, sheet.dataset.kind);
+  if (error) return toast(error);
   try {
-    if (id) await write(view.token, "update_expense", { id, ...args }, args.description ?? "Transfer");
-    else await write(view.token, "add_expense", args, args.description);
+    if (id) {
+      const changes = edited(args, openedArgs);
+      const label = openedArgs.description ?? "Transfer";
+      if (Object.keys(changes).length) await write(view.token, "update_expense", { id, ...changes }, label);
+    } else await write(view.token, "add_expense", args, args.description);
     sheet.close();
     refresh();
   } catch (e) {

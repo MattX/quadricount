@@ -565,29 +565,33 @@ export class GroupDO extends DurableObject<Env> {
   }
 
   /**
-   * Fetch an ECB rate. Only an answer from the provider saying it has no such rate is the
-   * caller's to fix (400: pass fx_rate). Anything else that goes wrong, such as no connection,
-   * a 5xx, or a body cut off or garbled, is temporary and ours: 503, so clients retry.
+   * Fetch an ECB rate. Only the provider confirming it has no such rate (a 404, or a
+   * well-formed answer without that currency) is the caller's to fix: 400, pass fx_rate.
+   * Every other failure (no connection, 5xx, 403, a body cut off or garbled) is about the
+   * provider, not the expense: 503, so clients keep the write and retry.
    */
   private async loadRate(from: string, to: string, date: string): Promise<void> {
     const day = date >= today() ? "latest" : date;
     const hint = `pass fx_rate (units of ${to} per 1 ${from})`;
     const unavailable = (why: string) => new ApiError(503, `The exchange-rate service ${why}; retry later or ${hint}`);
-    let body: { rates?: Record<string, unknown> };
+    const noRate = () => new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
+    let res: Response;
+    let body: unknown;
     try {
       // The timeout covers reading the body too.
-      const res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
+      res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
         signal: AbortSignal.timeout(10_000),
       });
-      if (res.status === 408 || res.status === 429 || res.status >= 500) throw unavailable(`returned ${res.status}`);
-      body = res.ok ? await res.json() : {};
+      if (res.status === 404) throw noRate();
+      if (!res.ok) throw unavailable(`returned ${res.status}`);
+      body = await res.json();
     } catch (e) {
       throw e instanceof ApiError ? e : unavailable("could not be reached or sent an unreadable response");
     }
-    const rate = body?.rates?.[to];
-    if (typeof rate !== "number" || !(rate > 0)) {
-      throw new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
-    }
+    const rates = (body as { rates?: unknown } | null)?.rates;
+    if (!rates || typeof rates !== "object") throw unavailable("sent an unexpected response");
+    const rate = (rates as Record<string, unknown>)[to];
+    if (typeof rate !== "number" || !(rate > 0)) throw noRate();
     this.fxCache.set(`${from}${to}${date}`, rate);
   }
 
