@@ -580,7 +580,7 @@ async function openExpense(id) {
         <label>Amount <input name="amount" required inputmode="decimal" value="${esc(e?.amount)}" placeholder="0.00" /></label>
         <label>Currency <input name="currency" required list="currencies" maxlength="3" class="cur" value="${esc(e?.currency ?? g.currency)}" /></label>
       </div>
-      <label class="fx" ${e && e.currency !== g.currency ? "" : "hidden"}>Rate to ${esc(g.currency)} <input name="fx_rate" inputmode="decimal" value="${esc(e?.fx_source === "manual" ? e.fx_rate : "")}" placeholder="auto (ECB)" /></label>
+      <label class="fx" ${e && e.currency !== g.currency ? "" : "hidden"}>Rate <small class="fx-pair"></small> <input name="fx_rate" inputmode="decimal" value="${esc(e?.fx_source === "manual" ? e.fx_rate : "")}" data-cur="${esc(e?.currency ?? "")}" placeholder="auto (ECB)" /></label>
       <div class="two">
         <label>${isTransfer ? "From" : "Paid by"} <select name="paid_by">${members
           .map((m) => `<option value="${m.id}" ${(e ? e.paid_by.id : entry.meId) === m.id ? "selected" : ""}>${esc(m.name)}</option>`)
@@ -619,11 +619,13 @@ async function openExpense(id) {
 
 function updatePreview() {
   const form = $("#expense-form");
-  if (!form || !form.mode) return;
-  const mode = form.mode.value;
+  if (!form) return;
   const cur = (form.currency.value || "").toUpperCase();
   const g = view.data.group;
   form.querySelector(".fx").hidden = !cur || cur === g.currency;
+  form.querySelector(".fx-pair").textContent = `(${g.currency} per 1 ${cur})`;
+  if (!form.mode) return; // a transfer has no split to preview
+  const mode = form.mode.value;
   const rows = [...form.querySelectorAll(".split li")];
   const on = rows.filter((r) => r.querySelector("[name=in]").checked);
   rows.forEach((r) => {
@@ -669,6 +671,10 @@ function expenseArgs(form, isEdit, kind) {
   if (cur !== g.currency) {
     // On an edit, an empty rate field means "use the ECB rate" (null), dropping a manual rate.
     const rate = form.fx_rate.value.trim().replace(",", ".");
+    // Checked here: NaN would be sent as null, which on an edit means "use the ECB rate".
+    if (rate && !(Number(rate) > 0 && Number.isFinite(Number(rate)))) {
+      return { error: "The rate must be a positive number" };
+    }
     args.fx_rate = rate ? Number(rate) : isEdit ? null : undefined;
   }
   if (form.mode) {
@@ -706,12 +712,15 @@ function edited(args, opened) {
   );
 }
 
-async function saveExpense() {
+async function saveExpense(button) {
   const form = $("#expense-form");
   const sheet = $("#sheet");
   const id = sheet.dataset.id;
   const { args, error } = expenseArgs(form, !!id, sheet.dataset.kind);
   if (error) return toast(error);
+  // Every write gets its own idempotency key, so a second click would record it twice.
+  // Save stays disabled until this one is sent, queued for retry, or rejected.
+  button.disabled = true;
   try {
     if (id) {
       const changes = edited(args, openedArgs);
@@ -722,13 +731,25 @@ async function saveExpense() {
     refresh();
   } catch (e) {
     toast(e.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
 // ---------- events ----------
 
 document.addEventListener("input", (ev) => {
-  if (ev.target.closest("#expense-form")) updatePreview();
+  const form = ev.target.closest("#expense-form");
+  if (!form) return;
+  // A rate belongs to one currency pair: 0.9 for USD would make JPY 1,000 worth EUR 900.
+  // Once the currency is a different valid code, the old rate is cleared (empty = ECB).
+  const rate = form.fx_rate;
+  const cur = form.currency.value.toUpperCase();
+  if (ev.target === rate) rate.dataset.cur = cur;
+  else if (ev.target === form.currency && rate.value && knownCurrency(cur) && cur !== rate.dataset.cur) {
+    rate.value = "";
+  }
+  updatePreview();
 });
 document.addEventListener("change", (ev) => {
   if (ev.target.closest("#expense-form")) updatePreview();
@@ -738,7 +759,7 @@ document.addEventListener("change", (ev) => {
 $("#sheet").addEventListener("submit", (ev) => {
   if (ev.submitter?.value === "save") {
     ev.preventDefault();
-    saveExpense();
+    saveExpense(ev.submitter);
   }
 });
 
@@ -747,6 +768,10 @@ document.addEventListener("submit", async (ev) => {
   if (form.method === "dialog") return;
   ev.preventDefault();
   const f = Object.fromEntries(new FormData(form));
+  // As with Save: no second group, key or member from a double-click.
+  const button = ev.submitter ?? form.querySelector("button");
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
   try {
     if (form.id === "create") {
       const res = await fetch("/api/groups", {
@@ -782,6 +807,8 @@ document.addEventListener("submit", async (ev) => {
     }
   } catch (e) {
     toast(e.message);
+  } finally {
+    if (button) button.disabled = false;
   }
 });
 

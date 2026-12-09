@@ -567,7 +567,8 @@ export class GroupDO extends DurableObject<Env> {
   /**
    * Fetch an ECB rate. Only the provider confirming it has no such rate (a 404, or a
    * well-formed answer without that currency) is the caller's to fix: 400, pass fx_rate.
-   * Every other failure (no connection, 5xx, 403, a body cut off or garbled) is about the
+   * Every other failure (no connection, 5xx, 403, a body cut off, garbled or holding a rate
+   * that isn't a positive number) is about the
    * provider, not the expense: 503, so clients keep the write and retry.
    */
   private async loadRate(from: string, to: string, date: string): Promise<void> {
@@ -590,8 +591,12 @@ export class GroupDO extends DurableObject<Env> {
     }
     const rates = (body as { rates?: unknown } | null)?.rates;
     if (!rates || typeof rates !== "object") throw unavailable("sent an unexpected response");
+    if (!Object.hasOwn(rates, to)) throw noRate();
+    // A rate that is there but isn't a usable number ("0.9", 0, 1e999) is a broken response.
     const rate = (rates as Record<string, unknown>)[to];
-    if (typeof rate !== "number" || !(rate > 0)) throw noRate();
+    if (typeof rate !== "number" || !Number.isFinite(rate) || !(rate > 0)) {
+      throw unavailable("sent an invalid rate");
+    }
     this.fxCache.set(`${from}${to}${date}`, rate);
   }
 

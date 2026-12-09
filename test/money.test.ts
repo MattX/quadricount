@@ -5,13 +5,24 @@ import { allocate, convert, formatAmount, parseAmount, settle } from "../src/mon
 test("parseAmount is exact and currency-aware", () => {
   assert.equal(parseAmount("12.5", "EUR"), 1250);
   assert.equal(parseAmount(12.34, "EUR"), 1234);
-  assert.equal(parseAmount(0.1 + 0.2, "EUR"), 30);
   assert.equal(parseAmount("1000", "JPY"), 1000);
   assert.equal(parseAmount("1.230", "EUR"), 123);
   assert.equal(parseAmount("1.234", "KWD"), 1234);
   assert.throws(() => parseAmount("1.234", "EUR"), /too many decimals/);
   assert.throws(() => parseAmount("12,50", "EUR"), /Invalid amount/);
   assert.throws(() => parseAmount("1.5", "JPY"), /too many decimals/);
+});
+
+test("parseAmount takes a number at the decimal it was written as, never rounding it", () => {
+  assert.equal(parseAmount(1234567890.123, "KWD"), 1234567890123);
+  assert.equal(parseAmount(1e3, "JPY"), 1000);
+  assert.equal(parseAmount(1.5e-2, "KWD"), 15);
+  assert.equal(parseAmount(-0, "EUR"), 0);
+  assert.throws(() => parseAmount(0.00000001, "EUR"), /too many decimals/);
+  assert.throws(() => parseAmount(0.1 + 0.2, "EUR"), /send it as a string/); // 0.30000000000000004
+  assert.throws(() => parseAmount(1234567890.1234567, "KWD"), /send it as a string/);
+  assert.throws(() => parseAmount(Infinity, "EUR"), /Invalid/);
+  assert.throws(() => parseAmount(NaN, "EUR"), /Invalid/);
 });
 
 test("formatAmount round-trips", () => {

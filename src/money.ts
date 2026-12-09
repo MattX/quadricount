@@ -26,18 +26,28 @@ export function parseAmount(input: string | number, currency: string): number {
   const [, neg, whole, frac = ""] = m;
   const fracTrim = frac.replace(/0+$/, "");
   if (fracTrim.length > exp) {
-    throw new MoneyError(`Amount "${input}" has too many decimals for ${currency} (max ${exp})`);
+    throw new MoneyError(`Amount "${s}" has too many decimals for ${currency} (max ${exp})`);
   }
   const minor = Number(whole) * 10 ** exp + Number(fracTrim.padEnd(exp, "0") || "0");
   if (!Number.isSafeInteger(minor)) throw new MoneyError(`Amount "${input}" is too large`);
   return neg ? -minor : minor;
 }
 
+/**
+ * A JSON number as the plain decimal it was written as: 1e-8 -> "0.00000001". Never rounds,
+ * so an amount with too many decimals is still rejected. A double holds any decimal of up to
+ * 15 significant digits exactly; past that, the number may no longer be what the caller wrote
+ * (1234567890.1234567 reads back as ...4568), so it has to come as a string.
+ */
 function numberToPlain(n: number): string {
-  if (!Number.isFinite(n)) throw new MoneyError(`Invalid amount ${n}`);
-  // Avoid exponent notation; 12 significant digits strips float noise like 0.1+0.2.
-  const s = n.toPrecision(12);
-  return s.includes("e") ? n.toFixed(0) : s.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  const { int, scale } = decimal(n);
+  const digits = (int < 0n ? -int : int).toString();
+  if (digits.replace(/^0+/, "").replace(/0+$/, "").length > 15) {
+    throw new MoneyError(`Amount ${n} has too many digits to send as a number; send it as a string`);
+  }
+  const padded = digits.padStart(scale + 1, "0");
+  const plain = scale ? `${padded.slice(0, -scale)}.${padded.slice(-scale)}` : padded;
+  return int < 0n ? `-${plain}` : plain;
 }
 
 /** Format minor units as a plain decimal string in major units: 1250 -> "12.50". */

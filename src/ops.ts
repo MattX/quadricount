@@ -4,7 +4,9 @@ import { z } from "zod";
 
 const amount = z
   .union([z.string(), z.number()])
-  .describe('Decimal amount in major units, e.g. "12.50" (string preferred for exactness)');
+  .describe(
+    'Decimal amount in major units, e.g. "12.50". A number is taken exactly as written, up to 15 significant digits; send longer amounts as strings.',
+  );
 const currency = z
   .string()
   .regex(/^[A-Z]{3}$/, "ISO 4217 code, e.g. EUR")
