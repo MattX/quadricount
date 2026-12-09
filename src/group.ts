@@ -151,7 +151,23 @@ CREATE TABLE log (
 CREATE TABLE idempotency (key TEXT PRIMARY KEY, op TEXT NOT NULL, response TEXT NOT NULL, at TEXT NOT NULL);
 `;
 
+/** An expense's split rows in the group's member order (the primary key orders them by id). */
+const SPLITS_IN_ORDER = `SELECT s.member_id, s.input, s.owed FROM splits s
+  JOIN members m ON m.id = s.member_id WHERE s.expense_id = ? ORDER BY m.position`;
+
 const now = () => new Date().toISOString();
+
+/**
+ * The copy of a response kept for idempotent replays. Fields that hold credentials are
+ * dropped: secrets are only ever stored as hashes, so a replay can't show them again.
+ */
+function redact(result: unknown, fields: readonly string[] | undefined): unknown {
+  if (!fields?.length || typeof result !== "object" || result === null) return result;
+  const copy: Record<string, unknown> = { ...result };
+  for (const f of fields) if (f in copy) copy[f] = null;
+  copy.replayed = `This is a repeat of an earlier request; ${fields.join(", ")} was only shown the first time.`;
+  return copy;
+}
 const today = () => now().slice(0, 10);
 
 export class GroupDO extends DurableObject<Env> {
@@ -268,7 +284,7 @@ export class GroupDO extends DurableObject<Env> {
             "INSERT INTO idempotency (key, op, response, at) VALUES (?, ?, ?, ?)",
             idemKey,
             opName,
-            JSON.stringify(result),
+            JSON.stringify(redact(result, def.secretFields)),
             now(),
           );
         }
@@ -473,7 +489,7 @@ export class GroupDO extends DurableObject<Env> {
     const row = this.sql.exec<ExpenseRow>("SELECT * FROM expenses WHERE id = ?", id).toArray()[0];
     if (!row) return null;
     const splits = this.sql
-      .exec<SplitRow>("SELECT member_id, input, owed FROM splits WHERE expense_id = ?", id)
+      .exec<SplitRow>(SPLITS_IN_ORDER, id)
       .toArray();
     return { row, splits };
   }
@@ -484,8 +500,12 @@ export class GroupDO extends DurableObject<Env> {
     return snap;
   }
 
-  /** Invariants every stored expense satisfies, whichever path wrote it. */
+  /**
+   * Invariants every live expense satisfies, whichever path wrote it. Deleted rows don't
+   * count towards balances, so they aren't checked: anything can always be deleted.
+   */
   private assertValid({ row, splits }: ExpenseSnap) {
+    if (row.deleted_at) return;
     const fail = (msg: string): never => {
       throw new ApiError(400, msg);
     };
@@ -611,9 +631,6 @@ export class GroupDO extends DurableObject<Env> {
         fx_source = "ecb";
       }
     }
-    const amount_base = convert(amount, cur, base, fx_rate);
-    if (amount_base <= 0) throw new ApiError(400, "Amount is too small after currency conversion");
-
     const payer = input.paid_by ? this.resolveMember(input.paid_by, all) : null;
     const paid_by = payer?.id ?? prev?.paid_by;
     if (!paid_by) throw new ApiError(400, "`paid_by` is required");
@@ -665,10 +682,28 @@ export class GroupDO extends DurableObject<Env> {
     }
     const position = new Map(all.map((m) => [m.id, m.position]));
     entries.sort((a, b) => position.get(a.member_id)! - position.get(b.member_id)!);
-    const owed = allocate(
-      amount_base,
-      entries.map((e) => e.input),
-    );
+
+    // The converted amount and each person's share are derived once, when the expense's
+    // financial inputs are set, and then kept as stored. If the inputs are unchanged (an
+    // edit to the notes, say), reuse them: recomputing would let a change in rounding or
+    // allocation rules silently rewrite history and everyone's balances.
+    const prevOwed = new Map(existing?.splits.map((x) => [x.member_id, x]) ?? []);
+    const unchanged =
+      !!prev &&
+      prev.amount === amount &&
+      prev.currency === cur &&
+      prev.fx_rate === fx_rate &&
+      prev.split_mode === mode &&
+      entries.length === prevOwed.size &&
+      entries.every((e) => prevOwed.get(e.member_id)?.input === e.input);
+    const amount_base = unchanged ? prev!.amount_base : convert(amount, cur, base, fx_rate);
+    if (amount_base <= 0) throw new ApiError(400, "Amount is too small after currency conversion");
+    const owed = unchanged
+      ? entries.map((e) => prevOwed.get(e.member_id)!.owed)
+      : allocate(
+          amount_base,
+          entries.map((e) => e.input),
+        );
 
     const at = now();
     const description = (input.description ?? prev?.description ?? "").trim();
@@ -866,7 +901,7 @@ export class GroupDO extends DurableObject<Env> {
           {
             row,
             splits: this.sql
-              .exec<SplitRow>("SELECT member_id, input, owed FROM splits WHERE expense_id = ?", row.id)
+              .exec<SplitRow>(SPLITS_IN_ORDER, row.id)
               .toArray(),
           },
           names,

@@ -1,5 +1,7 @@
-// Quadricount PWA. No framework, no build step: state -> HTML string -> #app.
+// Quadricount PWA. No framework: state -> HTML string -> #app.
 // All API calls go through POST /api/rpc/<op>, the same operations agents use.
+// money.js is built from src/money.ts, so previews use exactly the server's arithmetic.
+import { allocate, formatAmount, minorUnits, parseAmount } from "/money.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) =>
@@ -21,13 +23,6 @@ const todayISO = () => new Date().toISOString().slice(0, 10);
 
 // ---------- money ----------
 
-const decimals = (cur) => {
-  try {
-    return new Intl.NumberFormat("en", { style: "currency", currency: cur }).resolvedOptions().maximumFractionDigits;
-  } catch {
-    return 2;
-  }
-};
 const fmt = (amount, cur) => {
   try {
     return new Intl.NumberFormat(undefined, { style: "currency", currency: cur }).format(Number(amount));
@@ -35,19 +30,22 @@ const fmt = (amount, cur) => {
     return `${amount} ${cur}`;
   }
 };
-const toMinor = (v, cur) => Math.round(Number(String(v).replace(",", ".")) * 10 ** decimals(cur));
-const fromMinor = (m, cur) => (m / 10 ** decimals(cur)).toFixed(decimals(cur));
-/** Same largest-remainder split as the server, for live previews. */
-function allocate(total, weights) {
-  const sum = weights.reduce((a, b) => a + b, 0);
-  if (!(sum > 0) || !(total > 0)) return weights.map(() => 0);
-  const raw = weights.map((w) => (total * w) / sum);
-  const parts = raw.map(Math.floor);
-  let rest = total - parts.reduce((a, b) => a + b, 0);
-  const order = raw.map((r, i) => ({ i, f: r - Math.floor(r) })).sort((a, b) => b.f - a.f || a.i - b.i);
-  for (let k = 0; rest > 0; k++, rest--) parts[order[k % order.length].i]++;
-  return parts;
-}
+/** Minor units for a typed amount, or null while the input isn't a valid amount yet. */
+const toMinor = (v, cur) => {
+  try {
+    return parseAmount(String(v).trim().replace(",", "."), cur);
+  } catch {
+    return null;
+  }
+};
+const fromMinor = (m, cur) => formatAmount(m, cur);
+const knownCurrency = (cur) => {
+  try {
+    return /^[A-Z]{3}$/.test(cur) && minorUnits(cur) >= 0;
+  } catch {
+    return false;
+  }
+};
 
 // ---------- local data ----------
 
@@ -121,27 +119,40 @@ async function write(token, op, args, label) {
   }
 }
 
+/**
+ * Remove one entry, by its idempotency key, from the queue as it is now. Other tabs share
+ * the queue (localStorage), so it may have changed while a request was in flight.
+ */
+const unqueue = (idem) => store.set("qc.queue", queue().filter((q) => q.idem !== idem));
+
 let flushing = false;
 async function flush() {
   if (flushing || !queue().length) return;
   flushing = true;
   try {
-    while (queue().length) {
-      const [item] = queue();
-      try {
-        await rpc(item.token, item.op, item.args, item.idem);
-      } catch (e) {
-        if (retryable(e)) break; // keep it, with its idempotency key, for the next attempt
-        toast(`Couldn't sync "${item.label}": ${e.message}`);
-      }
-      store.set("qc.queue", queue().slice(1));
-    }
+    // One tab replays at a time; a tab that finds the lock taken skips this round.
+    if (navigator.locks) await navigator.locks.request("qc-flush", { ifAvailable: true }, (lock) => lock && replay());
+    else await replay();
   } finally {
     flushing = false;
     updateBanner();
     if (view.token) refresh();
   }
 }
+
+async function replay() {
+  for (let item; (item = queue()[0]); ) {
+    try {
+      await rpc(item.token, item.op, item.args, item.idem);
+    } catch (e) {
+      if (retryable(e)) return; // keep it, with its idempotency key, for the next attempt
+      toast(`Couldn't sync "${item.label}": ${e.message}`);
+    }
+    unqueue(item.idem);
+  }
+}
+
+addEventListener("storage", (e) => e.key === "qc.queue" && updateBanner());
 
 function updateBanner() {
   const n = queue().length;
@@ -545,7 +556,6 @@ function updatePreview() {
   const cur = (form.currency.value || "").toUpperCase();
   const g = view.data.group;
   form.querySelector(".fx").hidden = !cur || cur === g.currency;
-  const total = toMinor(form.amount.value || 0, cur);
   const rows = [...form.querySelectorAll(".split li")];
   const on = rows.filter((r) => r.querySelector("[name=in]").checked);
   rows.forEach((r) => {
@@ -553,16 +563,27 @@ function updatePreview() {
     r.querySelector(".w").placeholder = mode === "shares" ? "1" : "0.00";
     r.querySelector(".preview").textContent = "";
   });
-  let note = "";
+  const note = form.querySelector(".split-note");
+  note.textContent = "";
+  const total = knownCurrency(cur) ? toMinor(form.amount.value, cur) : null;
+  if (!total || total <= 0) return;
   if (mode === "exact") {
-    const sum = on.reduce((a, r) => a + toMinor(r.querySelector(".w").value || 0, cur), 0);
-    const left = total - sum;
-    note = left === 0 ? "Adds up ✓" : `${fromMinor(Math.abs(left), cur)} ${cur} ${left > 0 ? "left to assign" : "too much"}`;
-  } else {
-    const weights = on.map((r) => (mode === "shares" ? Number(r.querySelector(".w").value || 1) : 1));
-    allocate(total, weights).forEach((p, i) => (on[i].querySelector(".preview").textContent = total ? fmt(fromMinor(p, cur), cur) : ""));
+    const parts = on.map((r) => toMinor(r.querySelector(".w").value || "0", cur));
+    if (parts.includes(null)) return;
+    const left = total - parts.reduce((a, b) => a + b, 0);
+    note.textContent = left === 0 ? "Adds up ✓" : `${fromMinor(Math.abs(left), cur)} ${cur} ${left > 0 ? "left to assign" : "too much"}`;
+    return;
   }
-  form.querySelector(".split-note").textContent = note;
+  const weights = on.map((r) => (mode === "shares" ? Number(r.querySelector(".w").value || 1) : 1));
+  let parts;
+  try {
+    parts = allocate(total, weights);
+  } catch {
+    return; // e.g. every weight is zero: the server will say so on save
+  }
+  // The server splits the amount after converting it, so a foreign-currency preview is approximate.
+  const approx = cur === g.currency ? "" : "≈ ";
+  parts.forEach((p, i) => (on[i].querySelector(".preview").textContent = approx + fmt(fromMinor(p, cur), cur)));
 }
 
 async function saveExpense() {

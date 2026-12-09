@@ -82,6 +82,8 @@ export interface OpDef<S extends z.ZodObject = z.ZodObject> {
   write: boolean;
   /** Only the group's share link (the people) can do this, not agent keys. */
   ownerOnly?: boolean;
+  /** Response fields holding credentials: never stored, so idempotent replays return null. */
+  secretFields?: readonly string[];
 }
 
 function op<S extends z.ZodObject>(def: OpDef<S>): OpDef<S> {
@@ -220,6 +222,7 @@ export const OPS = {
     input: z.strictObject({ label: z.string().min(1).max(60) }),
     write: true,
     ownerOnly: true,
+    secretFields: ["key"],
   }),
   revoke_key: op({
     description: "Revoke an agent API key.",

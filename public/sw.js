@@ -1,6 +1,6 @@
 // App-shell service worker: the UI loads offline; API data is cached by app.js.
-const VERSION = "qc-v2";
-const SHELL = ["/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon.svg", "/icon-192.png"];
+const VERSION = "qc-v3";
+const SHELL = ["/", "/app.js", "/money.js", "/style.css", "/manifest.webmanifest", "/icon.svg", "/icon-192.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

@@ -31,6 +31,8 @@ R=$(api POST /api/expenses '{"description":"Chalet","amount":"300","paid_by":"al
 expect "equal split 300 / 3" '[.split.members[].owes] == ["100.00","100.00","100.00"]' "$R"
 R=$(api POST /api/expenses '{"description":"Fondue","amount":"10.00","paid_by":"Bob","split":{"mode":"equal","members":["Alice","Bob","Chloé"]}}')
 expect "remainder cent is assigned deterministically" '[.split.members[].owes] == ["3.34","3.33","3.33"]' "$R"
+R=$(api GET "/api/expenses/$(echo "$R" | jq -r .id)")
+expect "a stored split reads back in member order" '[.split.members[].name] == ["Alice","Bob","Chloé"]' "$R"
 R=$(api POST /api/expenses '{"description":"Lift passes","amount":"150","paid_by":"Chloé","split":{"mode":"shares","shares":{"Alice":2,"Bob":1}}}')
 expect "shares split 2:1" '[.split.members[].owes] == ["100.00","50.00"]' "$R"
 R=$(api POST /api/expenses '{"description":"Taxi","amount":"40","paid_by":"Alice","split":{"mode":"exact","amounts":{"Bob":"25","Chloé":"15"}}}')
@@ -99,6 +101,12 @@ R=$(TOKEN=$KEY api GET '/api/log?limit=1')
 expect "agent writes are attributed" '.items[0].actor == "claude (agent)"' "$R"
 R=$(TOKEN=$KEY api POST /api/keys '{"label":"sneaky"}')
 expect "agent key cannot mint keys" '.error | test("cannot manage keys")' "$R"
+N0=$(api GET /api/keys | jq '.items | length')
+K1=$(api POST /api/keys '{"label":"retry"}' -H "Idempotency-Key: key-1")
+K2=$(api POST /api/keys '{"label":"retry"}' -H "Idempotency-Key: key-1")
+expect "first key creation returns the key" '.key | startswith("qck_")' "$K1"
+expect "a replayed key creation doesn't return the stored secret" '.key == null and (.replayed | test("only shown the first time"))' "$K2"
+expect "a replayed key creation doesn't create a second key" ".items | length == $N0 + 1" "$(api GET /api/keys)"
 
 echo "MCP"
 mcp() { curl -s "$BASE/mcp" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \

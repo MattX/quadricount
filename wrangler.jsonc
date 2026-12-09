@@ -2,6 +2,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "quadricount",
   "main": "src/index.ts",
+  // The PWA uses the server's money code, built from src/money.ts before every dev/deploy.
+  "build": { "command": "npm run build:client", "watch_dir": "src" },
   "compatibility_date": "2026-12-01",
   "routes": [{ "pattern": "4count.terbium.io", "custom_domain": true }],
   "workers_dev": false,
