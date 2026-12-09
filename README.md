@@ -1,0 +1,96 @@
+# Quadricount
+
+A Tricount-style shared-expenses app on Cloudflare Workers, built for both people and agents:
+
+- **PWA**: groups, expenses, balances, settle-up. Works offline, updates live across phones, installable.
+- **REST API** and **MCP server** over the same operations, with per-agent API keys.
+- **Agent-safe writes**: idempotency keys, `dry_run` previews, an audit log of every change, and `undo`.
+
+No accounts. Like Tricount, a group is a secret link: anyone with the link can edit. Agents get their own revocable keys.
+
+## Architecture
+
+```
+Browser PWA (public/)  ─┐
+REST /api/*            ─┼─▶ Worker (Hono, src/index.ts) ─▶ Durable Object per group (src/group.ts)
+MCP  /mcp              ─┘                                   └─ SQLite: members, expenses, splits,
+                                                               log, tokens, idempotency
+```
+
+- **One Durable Object per group**, using its built-in SQLite. Writes to a group are serialized, so balances never race. The object also holds the WebSocket connections that push live updates.
+- **`src/ops.ts`** defines every operation once (zod schema + description). REST routes, `POST /api/rpc/<op>`, the MCP tool list and `GET /api` docs are all generated from it.
+- **Money** is stored in integer minor units (cents). Splits use largest-remainder rounding, so they always add up exactly (`src/money.ts`). Foreign-currency expenses are converted with a rate saved on the expense: either one you pass, or the ECB rate for that date from frankfurter.dev.
+- **Tokens** look like `<groupId>.<secret>` (share link) or `qck_<groupId>.<secret>` (agent key). Only SHA-256 hashes are stored.
+
+## Develop
+
+```sh
+npm install
+npm run dev          # http://localhost:8787
+npm test             # unit tests for the money logic
+npm run smoke        # end-to-end API/MCP/WebSocket checks against the dev server
+npm run typecheck
+```
+
+## Deploy
+
+```sh
+npx wrangler login
+npm run deploy
+```
+
+Production is served at https://4count.terbium.io (a custom domain in `wrangler.jsonc`; workers.dev and preview URLs are disabled). Durable Objects with SQLite storage are available on the Workers free plan.
+
+## Connect an agent
+
+In the app: **Group → Agent keys → Create key**. The dialog shows the key once, plus a ready-to-paste command:
+
+```sh
+claude mcp add --transport http quadricount https://<your-worker>/mcp \
+  --header "Authorization: Bearer qck_..."
+```
+
+For clients that can't send headers, use `https://<your-worker>/mcp/<key>` as the server URL. Keep that URL secret, because it contains the key.
+
+Agent keys can do everything except manage keys. Their changes appear in the history as `<label> (agent)` and get an "agent" badge in the expense list.
+
+**MCP tools:** `get_group`, `update_group`, `add_member`, `update_member`, `list_expenses`, `get_expense`, `add_expense`, `update_expense`, `delete_expense`, `add_transfer`, `get_balances`, `settle_up`, `get_log`, `undo`.
+
+## REST
+
+`GET /api` returns every operation with its JSON Schema. Send `Authorization: Bearer <token>` on every call.
+
+| | |
+|---|---|
+| `POST /api/groups` | `{name, currency, members: [..]}` → `{token, share_url}` (no auth) |
+| `POST /api/rpc/<op>` | any operation, arguments as the JSON body |
+| `GET/PATCH /api/group` | |
+| `POST /api/members`, `PATCH /api/members/:id` | |
+| `GET /api/expenses?q=&member=&from=&to=&kind=&limit=&offset=` | |
+| `POST /api/expenses`, `GET/PATCH/DELETE /api/expenses/:id` | |
+| `POST /api/transfers` | `{from, to, amount}` |
+| `GET /api/balances`, `GET /api/settle-up` | |
+| `GET /api/log`, `POST /api/undo` | `{seq}` |
+| `GET/POST /api/keys`, `DELETE /api/keys/:id` | share link only |
+| `GET /api/ws?token=` | WebSocket; receives `{"type":"changed"}` |
+
+How requests work:
+- Members can be referenced by id or by name (case-insensitive).
+- Amounts are decimal strings in major units (`"12.50"`). Too many decimals is an error, never silent rounding.
+- On writes, send an `Idempotency-Key` header or an `idempotency_key` field so retries don't create duplicates.
+
+Example:
+
+```sh
+curl -X POST https://<worker>/api/expenses -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"description":"Dinner","amount":"84.20","paid_by":"Alice","split":{"mode":"shares","shares":{"Alice":2,"Bob":1}}}'
+```
+
+Split modes: `{"mode":"equal","members":[..]}` (defaults to everyone), `{"mode":"shares","shares":{name: weight}}`, `{"mode":"exact","amounts":{name: "12.50"}}`.
+
+## Not done yet
+
+- **Abuse protection**: `POST /api/groups` has no auth. Before sharing the URL widely, add a [rate-limit binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) or Turnstile.
+- **One key for several groups**: each agent key is scoped to one group. For one agent working across all your groups, add a small "account" Durable Object that holds several group tokens.
+- **Missing features**: negative amounts (income or refunds), receipt photos (R2), CSV export, import from Tricount or Splitwise.
+- **Share link rotation**: the share link can't be rotated yet (agent keys can be revoked).
