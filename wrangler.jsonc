@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "quadricount",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "4count.terbium.io", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api", "/api/*", "/mcp", "/mcp/*"]
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "GROUP", "class_name": "GroupDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GroupDO"] }],
+  "observability": { "enabled": true }
+}
