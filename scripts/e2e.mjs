@@ -160,6 +160,24 @@ await step("offline: a new expense waits in the outbox, then syncs when back onl
   await page.locator("#banner").waitFor({ state: "detached" });
 });
 
+await step("offline: a queued Mark paid can't be tapped again, and syncs once", async () => {
+  await page.click(".tabs a:has-text('Balances')");
+  const first = page.locator(".settle").first();
+  await first.waitFor();
+  const pair = await first.locator("span").first().textContent();
+  const before = (await api("list_expenses", { kind: "transfer" })).total;
+  await ctx.setOffline(true);
+  await first.getByRole("button", { name: "Mark paid" }).click();
+  const waiting = page.locator(".settle.pending", { hasText: pair });
+  await waiting.getByText("waiting to sync").waitFor();
+  assert.ok(await waiting.getByRole("button", { name: "Mark paid" }).isDisabled(), "a queued payment can be marked paid again");
+  await ctx.setOffline(false);
+  await waiting.waitFor({ state: "detached", timeout: 15000 });
+  await page.locator("#banner").waitFor({ state: "detached" });
+  assert.equal((await api("list_expenses", { kind: "transfer" })).total, before + 1);
+  await page.click(".tabs a:has-text('Expenses')");
+});
+
 await step("delete from the sheet", async () => {
   await page.locator(".row", { hasText: "Croissants" }).click();
   await sheet().getByRole("button", { name: "Delete" }).click();

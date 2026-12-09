@@ -1,6 +1,7 @@
+import { groupOf } from "./api.ts";
 import { TabError } from "./Group.tsx";
 import { useAction } from "./hooks.ts";
-import { write } from "./outbox.ts";
+import { usePending, write } from "./outbox.ts";
 import { useRead } from "./queries.ts";
 import type { Balances, SettleUp } from "./types.ts";
 import { fmt } from "./util.ts";
@@ -9,6 +10,15 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
   const balances = useRead<Balances>(token, "get_balances");
   const settle = useRead<SettleUp>(token, "settle_up");
   const [busy, run] = useAction();
+  // Suggestions come from the server, which hasn't seen transfers still in the outbox: until
+  // one syncs, and settle-up has been refetched since, its suggestion must not be tapped again.
+  const group = groupOf(token);
+  const queued = usePending().filter((p) => p.group === group && p.op === "add_transfer");
+  const isQueued = (from: string, to: string) =>
+    queued.some((p) => {
+      const a = p.args as { from?: string; to?: string };
+      return a.from === from && a.to === to;
+    });
   const b = balances.data;
   const s = settle.data;
   const error = balances.error ?? settle.error;
@@ -46,13 +56,15 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
                 if (!confirm(`Record that ${label}?`)) return;
                 await write(token, "add_transfer", { from: t.from.id, to: t.to.id, amount: t.amount }, label);
               });
+            const waiting = isQueued(t.from.id, t.to.id);
             return (
-              <li key={`${t.from.id}-${t.to.id}`} className="settle">
+              <li key={`${t.from.id}-${t.to.id}`} className={waiting ? "settle pending" : "settle"}>
                 <span>
                   <strong>{t.from.name}</strong> pays <strong>{t.to.name}</strong>
+                  {waiting && <small> · waiting to sync</small>}
                 </span>
                 <span className="num">{fmt(t.amount, s.currency)}</span>
-                <button disabled={busy} onClick={record}>
+                <button disabled={busy || waiting || settle.isFetching} onClick={record}>
                   Mark paid
                 </button>
               </li>

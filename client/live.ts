@@ -8,7 +8,6 @@ export function useLiveUpdates(token: string) {
     let socket: WebSocket | undefined;
     let ping: ReturnType<typeof setInterval> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let connectedBefore = false;
 
     const retry = () => {
       if (!closed) timer = setTimeout(connect, 3000);
@@ -30,9 +29,9 @@ export function useLiveUpdates(token: string) {
       socket = ws;
       ws.onopen = () => {
         ping = setInterval(() => ws.send("ping"), 30_000);
-        // Anything that changed while we were disconnected wasn't announced.
-        if (connectedBefore) invalidateGroup(token);
-        connectedBefore = true;
+        // Anything that changed before we connected (since the last read, or while we were
+        // disconnected) wasn't announced, including on the first connection.
+        invalidateGroup(token);
       };
       ws.onmessage = (e) => {
         if (e.data !== "pong") invalidateGroup(token);
