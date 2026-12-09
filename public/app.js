@@ -1,0 +1,716 @@
+// Quadricount PWA. No framework, no build step: state -> HTML string -> #app.
+// All API calls go through POST /api/rpc/<op>, the same operations agents use.
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const store = {
+  get(k, d) {
+    try {
+      return JSON.parse(localStorage.getItem(k)) ?? d;
+    } catch {
+      return d;
+    }
+  },
+  set(k, v) {
+    localStorage.setItem(k, JSON.stringify(v));
+  },
+};
+const uuid = () => crypto.randomUUID();
+const todayISO = () => new Date().toISOString().slice(0, 10);
+
+// ---------- money ----------
+
+const decimals = (cur) => {
+  try {
+    return new Intl.NumberFormat("en", { style: "currency", currency: cur }).resolvedOptions().maximumFractionDigits;
+  } catch {
+    return 2;
+  }
+};
+const fmt = (amount, cur) => {
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: cur }).format(Number(amount));
+  } catch {
+    return `${amount} ${cur}`;
+  }
+};
+const toMinor = (v, cur) => Math.round(Number(String(v).replace(",", ".")) * 10 ** decimals(cur));
+const fromMinor = (m, cur) => (m / 10 ** decimals(cur)).toFixed(decimals(cur));
+/** Same largest-remainder split as the server, for live previews. */
+function allocate(total, weights) {
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (!(sum > 0) || !(total > 0)) return weights.map(() => 0);
+  const raw = weights.map((w) => (total * w) / sum);
+  const parts = raw.map(Math.floor);
+  let rest = total - parts.reduce((a, b) => a + b, 0);
+  const order = raw.map((r, i) => ({ i, f: r - Math.floor(r) })).sort((a, b) => b.f - a.f || a.i - b.i);
+  for (let k = 0; rest > 0; k++, rest--) parts[order[k % order.length].i]++;
+  return parts;
+}
+
+// ---------- local data ----------
+
+const groups = () => store.get("qc.groups", []);
+const groupEntry = (token) => groups().find((g) => g.token === token);
+function saveGroup(token, patch) {
+  const list = groups();
+  const i = list.findIndex((g) => g.token === token);
+  if (i < 0) list.unshift({ token, ...patch });
+  else list[i] = { ...list[i], ...patch };
+  store.set("qc.groups", list);
+}
+function forgetGroup(token) {
+  store.set("qc.groups", groups().filter((g) => g.token !== token));
+}
+
+// ---------- API, with offline cache and write queue ----------
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function rpc(token, op, args = {}, idem) {
+  const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+  const me = groupEntry(token)?.meName;
+  if (me) headers["X-Actor"] = encodeURIComponent(me);
+  if (idem) headers["Idempotency-Key"] = idem;
+  const res = await fetch(`/api/rpc/${op}`, { method: "POST", headers, body: JSON.stringify(args) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, data.error || res.statusText);
+  return data;
+}
+
+/** Read: fresh from the network, falling back to the last copy when offline. */
+async function read(token, op, args = {}) {
+  const key = `qc.cache.${token.split(".")[0]}.${op}.${JSON.stringify(args)}`;
+  try {
+    const data = await rpc(token, op, args);
+    store.set(key, data);
+    return data;
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    const cached = store.get(key, null);
+    if (cached) return cached;
+    throw new Error("You're offline and this hasn't been loaded before");
+  }
+}
+
+const queue = () => store.get("qc.queue", []);
+
+/** Write: sent now if possible, otherwise queued with its idempotency key and replayed later. */
+async function write(token, op, args, label) {
+  const idem = uuid();
+  try {
+    return await rpc(token, op, args, idem);
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    store.set("qc.queue", [...queue(), { token, op, args, idem, label, at: Date.now() }]);
+    toast("Offline: saved, will sync when you're back online");
+    updateBanner();
+    return null;
+  }
+}
+
+let flushing = false;
+async function flush() {
+  if (flushing || !queue().length) return;
+  flushing = true;
+  try {
+    while (queue().length) {
+      const [item] = queue();
+      try {
+        await rpc(item.token, item.op, item.args, item.idem);
+      } catch (e) {
+        if (!(e instanceof ApiError)) break; // still offline
+        toast(`Couldn't sync "${item.label}": ${e.message}`);
+      }
+      store.set("qc.queue", queue().slice(1));
+    }
+  } finally {
+    flushing = false;
+    updateBanner();
+    if (view.token) refresh();
+  }
+}
+
+function updateBanner() {
+  const n = queue().length;
+  const el = $("#banner");
+  el.hidden = n === 0 && navigator.onLine;
+  el.textContent = n
+    ? `${n} change${n > 1 ? "s" : ""} waiting to sync`
+    : navigator.onLine
+      ? ""
+      : "Offline: showing saved data";
+}
+addEventListener("online", () => (updateBanner(), flush()));
+addEventListener("offline", updateBanner);
+setInterval(flush, 30000);
+
+let toastTimer;
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 3500);
+}
+
+// ---------- live updates ----------
+
+let socket;
+let socketToken;
+function connect(token) {
+  if (socketToken === token && socket && socket.readyState <= 1) return;
+  socket?.close();
+  socketToken = token;
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}/api/ws?token=${encodeURIComponent(token)}`);
+  socket = ws;
+  let ping;
+  ws.onopen = () => (ping = setInterval(() => ws.send("ping"), 30000));
+  ws.onmessage = (e) => {
+    if (e.data !== "pong" && view.token === token) refresh();
+  };
+  ws.onclose = () => {
+    clearInterval(ping);
+    if (socketToken === token && view.token === token) setTimeout(() => connect(token), 3000);
+  };
+}
+
+// ---------- routing ----------
+
+const view = { token: null, tab: "expenses", q: "", data: {} };
+
+function route() {
+  const m = location.hash.match(/^#\/g\/([^/]+)(?:\/(\w+))?/);
+  if (m) {
+    const token = decodeURIComponent(m[1]);
+    const tab = m[2] || "expenses";
+    if (view.token !== token) view.data = {};
+    Object.assign(view, { token, tab });
+    connect(token);
+    renderGroup();
+    refresh();
+  } else {
+    view.token = null;
+    socketToken = null;
+    socket?.close();
+    renderHome();
+  }
+}
+addEventListener("hashchange", route);
+
+async function refresh() {
+  const { token, tab } = view;
+  if (!token) return;
+  try {
+    const group = await read(token, "get_group");
+    if (view.token !== token) return;
+    view.data.group = group;
+    saveGroup(token, { name: group.name, currency: group.currency, ...myBalance(token, group) });
+    if (tab === "expenses") view.data.expenses = await read(token, "list_expenses", { limit: 200, ...(view.q && { q: view.q }) });
+    if (tab === "balances") {
+      view.data.balances = await read(token, "get_balances");
+      view.data.settle = await read(token, "settle_up");
+    }
+    if (tab === "settings") {
+      view.data.log = await read(token, "get_log", { limit: 40 });
+      view.data.keys = await read(token, "list_keys").catch(() => ({ items: [] }));
+    }
+    view.error = null;
+  } catch (e) {
+    view.error = e.message;
+    if (e.status === 401) view.error = "This link is invalid or no longer works.";
+  }
+  if (view.token === token && view.tab === tab) renderGroup();
+}
+
+function myBalance(token, group) {
+  const meId = groupEntry(token)?.meId;
+  const me = group.members.find((m) => m.id === meId);
+  return me ? { myBalance: me.balance } : {};
+}
+
+// ---------- home ----------
+
+function renderHome() {
+  const list = groups();
+  $("#app").innerHTML = `
+    <header class="bar"><h1 class="brand">${logo()} Quadricount</h1></header>
+    <section class="page">
+      ${
+        list.length
+          ? `<ul class="cards">${list
+              .map(
+                (g) => `<li><a class="card group-card" href="#/g/${encodeURIComponent(g.token)}">
+                  <span class="title">${esc(g.name || "Group")}</span>
+                  ${g.myBalance != null ? `<span class="${Number(g.myBalance) < 0 ? "neg" : "pos"}">${fmt(g.myBalance, g.currency)}</span>` : ""}
+                </a></li>`,
+              )
+              .join("")}</ul>`
+          : `<p class="empty">Split costs with friends. Every group gets a link to share, and API keys your agents can use.</p>`
+      }
+      <form class="card form" id="create">
+        <h2>New group</h2>
+        <label>Name <input name="name" required maxlength="100" placeholder="Ski trip" /></label>
+        <label>Currency <input name="currency" required value="EUR" list="currencies" maxlength="3" class="cur" /></label>
+        <label>People <textarea name="members" rows="2" placeholder="Alice, Bob, Chloé"></textarea></label>
+        <button class="primary">Create</button>
+      </form>
+      <form class="card form" id="join">
+        <h2>Open a shared group</h2>
+        <input name="link" placeholder="Paste the group link" required />
+        <button>Open</button>
+      </form>
+    </section>`;
+}
+
+// ---------- group ----------
+
+function renderGroup() {
+  const { token, tab, data } = view;
+  const g = data.group;
+  const entry = groupEntry(token) || {};
+  const tabs = [
+    ["expenses", "Expenses"],
+    ["balances", "Balances"],
+    ["settings", "Group"],
+  ];
+  $("#app").innerHTML = `
+    <header class="bar">
+      <a href="#/" class="back" aria-label="All groups">‹</a>
+      <div class="bar-title">
+        <h1>${esc(g?.name ?? entry.name ?? "…")}</h1>
+        ${g ? `<small>${g.expense_count} expenses · ${fmt(g.total_spent, g.currency)} total</small>` : ""}
+      </div>
+    </header>
+    <nav class="tabs">${tabs
+      .map(([id, label]) => `<a href="#/g/${encodeURIComponent(token)}/${id}" class="${tab === id ? "on" : ""}">${label}</a>`)
+      .join("")}</nav>
+    <section class="page">
+      ${view.error ? `<p class="error">${esc(view.error)}</p>` : ""}
+      ${!g ? `<p class="empty">Loading…</p>` : tab === "balances" ? balancesTab(g) : tab === "settings" ? settingsTab(g) : expensesTab(g, entry)}
+    </section>
+    ${g && tab === "expenses" ? `<button class="fab" data-action="new-expense" aria-label="Add expense">+</button>` : ""}`;
+}
+
+function whoAreYou(g) {
+  return `<div class="card me-pick"><strong>Who are you?</strong>
+    <div class="chips">${g.members
+      .filter((m) => !m.archived)
+      .map((m) => `<button data-action="set-me" data-id="${m.id}" data-name="${esc(m.name)}">${esc(m.name)}</button>`)
+      .join("")}</div></div>`;
+}
+
+function expensesTab(g, entry) {
+  const meId = entry.meId;
+  const items = view.data.expenses?.items ?? [];
+  const pending = queue().filter((q) => q.token === view.token && q.op === "add_expense");
+  let lastDate = "";
+  const rows = items
+    .map((e) => {
+      const header = e.date !== lastDate ? `<li class="date">${new Date(e.date + "T00:00").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}</li>` : "";
+      lastDate = e.date;
+      const base = e.amount_in_group_currency ?? e.amount;
+      const mine = e.split.members.find((s) => s.id === meId);
+      let note = "";
+      if (meId && e.kind === "expense") {
+        const lent = (e.paid_by.id === meId ? Number(base) : 0) - Number(mine?.owes ?? 0);
+        if (Math.abs(lent) >= 0.005) note = `<span class="${lent > 0 ? "pos" : "neg"}">${lent > 0 ? "you lent" : "you borrowed"} ${fmt(Math.abs(lent), g.currency)}</span>`;
+        else note = `<span class="muted">not involved</span>`;
+      }
+      const who =
+        e.kind === "transfer"
+          ? `${esc(e.paid_by.name)} → ${esc(e.split.members[0]?.name)}`
+          : `${esc(e.paid_by.name)} paid${e.created_by.endsWith("(agent)") ? ` · <span class="agent" title="${esc(e.created_by)}">agent</span>` : ""}`;
+      return `${header}<li><button class="row ${e.kind}" data-action="edit-expense" data-id="${e.id}">
+        <span class="icon">${e.kind === "transfer" ? "⇄" : (esc(e.category?.[0]) || "•")}</span>
+        <span class="main"><span class="title">${esc(e.description)}</span><small>${who}</small></span>
+        <span class="amt"><span>${fmt(e.amount, e.currency)}</span><small>${note}</small></span>
+      </button></li>`;
+    })
+    .join("");
+  return `
+    ${!meId ? whoAreYou(g) : ""}
+    <form id="search" class="search"><input type="search" name="q" value="${esc(view.q)}" placeholder="Search expenses" /></form>
+    ${pending.map((p) => `<div class="row pending"><span class="main"><span class="title">${esc(p.label)}</span><small>waiting to sync</small></span></div>`).join("")}
+    ${rows ? `<ul class="list">${rows}</ul>` : `<p class="empty">${view.q ? "Nothing matches." : "No expenses yet. Tap + to add one."}</p>`}`;
+}
+
+function balancesTab(g) {
+  const b = view.data.balances;
+  const s = view.data.settle;
+  if (!b || !s) return `<p class="empty">Loading…</p>`;
+  const max = Math.max(...b.members.map((m) => Math.abs(Number(m.balance))), 0.01);
+  const meId = groupEntry(view.token)?.meId;
+  return `
+    <ul class="balances card">${b.members
+      .map((m) => {
+        const v = Number(m.balance);
+        const w = (Math.abs(v) / max) * 50;
+        return `<li class="${m.id === meId ? "me" : ""}">
+          <span class="name">${esc(m.name)}</span>
+          <span class="track"><span class="fill ${v < 0 ? "neg" : "pos"}" style="${v < 0 ? `right:50%;width:${w}%` : `left:50%;width:${w}%`}"></span></span>
+          <span class="${v < 0 ? "neg" : v > 0 ? "pos" : "muted"} num">${fmt(m.balance, b.currency)}</span>
+        </li>`;
+      })
+      .join("")}</ul>
+    <h2>Settle up</h2>
+    ${
+      s.transfers.length
+        ? `<ul class="list card">${s.transfers
+            .map(
+              (t, i) => `<li class="settle"><span><strong>${esc(t.from.name)}</strong> pays <strong>${esc(t.to.name)}</strong></span>
+                <span class="num">${fmt(t.amount, s.currency)}</span>
+                <button data-action="record-transfer" data-i="${i}">Mark paid</button></li>`,
+            )
+            .join("")}</ul>`
+        : `<p class="empty">Everyone is settled up 🎉</p>`
+    }`;
+}
+
+function settingsTab(g) {
+  const entry = groupEntry(view.token) || {};
+  const shareUrl = `${location.origin}/#/g/${view.token}`;
+  const keys = view.data.keys?.items ?? [];
+  const log = view.data.log?.items ?? [];
+  const undoable = new Set(["add_expense", "update_expense", "delete_expense", "add_transfer", "add_member", "update_member", "update_group", "undo"]);
+  return `
+    <div class="card">
+      <h2>Share</h2>
+      <p class="muted">Anyone with this link can view and edit the group.</p>
+      <div class="copy"><input readonly value="${esc(shareUrl)}" /><button data-action="share" data-text="${esc(shareUrl)}">Share</button></div>
+    </div>
+    <div class="card">
+      <h2>People</h2>
+      <ul class="members">${g.members
+        .map(
+          (m) => `<li class="${m.archived ? "archived" : ""}"><span>${esc(m.name)}${m.id === entry.meId ? ` <span class="tag">you</span>` : ""}${m.archived ? ` <span class="tag">archived</span>` : ""}</span>
+          <span><button class="link" data-action="rename-member" data-id="${m.id}" data-name="${esc(m.name)}">Rename</button>
+          <button class="link" data-action="archive-member" data-id="${m.id}" data-archived="${m.archived ? 1 : 0}">${m.archived ? "Restore" : "Archive"}</button></span></li>`,
+        )
+        .join("")}</ul>
+      <form id="add-member" class="inline"><input name="name" placeholder="Add a person" required maxlength="60" /><button>Add</button></form>
+      <p class="muted small">You are <strong>${esc(entry.meName ?? "not set")}</strong>. <button class="link" data-action="forget-me">Change</button></p>
+    </div>
+    <div class="card">
+      <h2>Agent keys</h2>
+      <p class="muted">Give an AI agent its own key. Its changes are labelled in the history, and you can revoke it any time.</p>
+      <ul class="members">${keys
+        .map(
+          (k) => `<li class="${k.revoked_at ? "archived" : ""}"><span>${esc(k.label)} <small class="muted">${k.revoked_at ? "revoked" : k.last_used_at ? "used " + ago(k.last_used_at) : "never used"}</small></span>
+          ${k.revoked_at ? "" : `<button class="link danger" data-action="revoke-key" data-id="${k.id}" data-label="${esc(k.label)}">Revoke</button>`}</li>`,
+        )
+        .join("")}</ul>
+      <form id="create-key" class="inline"><input name="label" placeholder="Label, e.g. claude" required maxlength="60" /><button>Create key</button></form>
+    </div>
+    <div class="card">
+      <h2>History</h2>
+      <ul class="log">${log
+        .map(
+          (l) => `<li><span><span class="summary">${esc(l.summary)}</span><small class="muted">${esc(l.actor)} · ${ago(l.at)}</small></span>
+          ${undoable.has(l.op) ? `<button class="link" data-action="undo" data-seq="${l.seq}">Undo</button>` : ""}</li>`,
+        )
+        .join("")}</ul>
+    </div>
+    <div class="card">
+      <h2>Settings</h2>
+      <form id="rename-group" class="inline"><input name="name" value="${esc(g.name)}" required maxlength="100" /><button>Rename</button></form>
+      <button class="link danger" data-action="forget-group">Remove from this device</button>
+    </div>`;
+}
+
+function ago(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(iso).toLocaleDateString();
+}
+
+// ---------- expense sheet ----------
+
+async function openExpense(id) {
+  const g = view.data.group;
+  const active = g.members.filter((m) => !m.archived);
+  let e = null;
+  if (id) {
+    try {
+      e = await read(view.token, "get_expense", { id });
+    } catch (err) {
+      return toast(err.message);
+    }
+  }
+  const entry = groupEntry(view.token) || {};
+  const mode = e?.split.mode ?? "equal";
+  const inSplit = new Map((e?.split.members ?? []).map((s) => [s.id, s]));
+  const members = e ? g.members.filter((m) => !m.archived || inSplit.has(m.id) || m.id === e.paid_by.id) : active;
+  const isTransfer = e?.kind === "transfer";
+  const sheet = $("#sheet");
+  sheet.innerHTML = `
+    <form method="dialog" id="expense-form" class="sheet">
+      <header><button value="cancel" formnovalidate class="link">Cancel</button><strong>${e ? (isTransfer ? "Transfer" : "Edit expense") : "New expense"}</strong><button class="link strong" value="save">Save</button></header>
+      ${isTransfer ? "" : `<label>What <input name="description" required maxlength="200" value="${esc(e?.description)}" placeholder="Dinner" /></label>`}
+      <div class="two">
+        <label>Amount <input name="amount" required inputmode="decimal" value="${esc(e?.amount)}" placeholder="0.00" /></label>
+        <label>Currency <input name="currency" required list="currencies" maxlength="3" class="cur" value="${esc(e?.currency ?? g.currency)}" /></label>
+      </div>
+      <label class="fx" ${e && e.currency !== g.currency ? "" : "hidden"}>Rate to ${esc(g.currency)} <input name="fx_rate" inputmode="decimal" value="${esc(e?.fx_source === "manual" ? e.fx_rate : "")}" placeholder="auto (ECB)" /></label>
+      <div class="two">
+        <label>${isTransfer ? "From" : "Paid by"} <select name="paid_by">${members
+          .map((m) => `<option value="${m.id}" ${(e ? e.paid_by.id : entry.meId) === m.id ? "selected" : ""}>${esc(m.name)}</option>`)
+          .join("")}</select></label>
+        <label>Date <input type="date" name="date" value="${esc(e?.date ?? todayISO())}" /></label>
+      </div>
+      ${
+        isTransfer
+          ? `<p class="muted">To ${esc(e.split.members[0]?.name)}</p>`
+          : `<div class="seg" role="radiogroup">${["equal", "shares", "exact"]
+              .map((m) => `<label><input type="radio" name="mode" value="${m}" ${mode === m ? "checked" : ""} />${{ equal: "Equally", shares: "By shares", exact: "Exact amounts" }[m]}</label>`)
+              .join("")}</div>
+            <ul class="split">${members
+              .map((m) => {
+                const s = inSplit.get(m.id);
+                const on = e ? !!s : !m.archived;
+                return `<li data-id="${m.id}"><label><input type="checkbox" name="in" value="${m.id}" ${on ? "checked" : ""} /> ${esc(m.name)}</label>
+                  <input class="w" name="w_${m.id}" inputmode="decimal" value="${esc(mode === "shares" ? (s?.shares ?? "") : mode === "exact" ? (s?.amount ?? "") : "")}" placeholder="${mode === "shares" ? "1" : "0.00"}" />
+                  <span class="preview num"></span></li>`;
+              })
+              .join("")}</ul>
+            <p class="muted small split-note"></p>`
+      }
+      <label>Notes <input name="notes" maxlength="1000" value="${esc(e?.notes)}" /></label>
+      ${e ? `<button type="button" class="danger wide" data-action="delete-expense" data-id="${e.id}">Delete</button>` : ""}
+      ${e ? `<p class="muted small">Added by ${esc(e.created_by)} · ${ago(e.created_at)}</p>` : ""}
+    </form>`;
+  sheet.dataset.id = id ?? "";
+  sheet.dataset.kind = e?.kind ?? "expense";
+  updatePreview();
+  sheet.showModal();
+}
+
+function updatePreview() {
+  const form = $("#expense-form");
+  if (!form || !form.mode) return;
+  const mode = form.mode.value;
+  const cur = (form.currency.value || "").toUpperCase();
+  const g = view.data.group;
+  form.querySelector(".fx").hidden = !cur || cur === g.currency;
+  const total = toMinor(form.amount.value || 0, cur);
+  const rows = [...form.querySelectorAll(".split li")];
+  const on = rows.filter((r) => r.querySelector("[name=in]").checked);
+  rows.forEach((r) => {
+    r.querySelector(".w").hidden = mode === "equal" || !r.querySelector("[name=in]").checked;
+    r.querySelector(".w").placeholder = mode === "shares" ? "1" : "0.00";
+    r.querySelector(".preview").textContent = "";
+  });
+  let note = "";
+  if (mode === "exact") {
+    const sum = on.reduce((a, r) => a + toMinor(r.querySelector(".w").value || 0, cur), 0);
+    const left = total - sum;
+    note = left === 0 ? "Adds up ✓" : `${fromMinor(Math.abs(left), cur)} ${cur} ${left > 0 ? "left to assign" : "too much"}`;
+  } else {
+    const weights = on.map((r) => (mode === "shares" ? Number(r.querySelector(".w").value || 1) : 1));
+    allocate(total, weights).forEach((p, i) => (on[i].querySelector(".preview").textContent = total ? fmt(fromMinor(p, cur), cur) : ""));
+  }
+  form.querySelector(".split-note").textContent = note;
+}
+
+async function saveExpense() {
+  const form = $("#expense-form");
+  const sheet = $("#sheet");
+  const g = view.data.group;
+  const id = sheet.dataset.id;
+  const cur = form.currency.value.toUpperCase();
+  const args = {
+    amount: form.amount.value.trim().replace(",", "."),
+    currency: cur,
+    paid_by: form.paid_by.value,
+    date: form.date.value,
+    notes: form.notes.value.trim() || (id ? null : undefined),
+  };
+  if (form.description) args.description = form.description.value.trim();
+  if (cur !== g.currency && form.fx_rate.value) args.fx_rate = Number(form.fx_rate.value.replace(",", "."));
+  if (form.mode) {
+    const mode = form.mode.value;
+    const ids = [...form.querySelectorAll("[name=in]:checked")].map((c) => c.value);
+    if (!ids.length) return toast("Pick at least one person to split with");
+    const val = (mid) => form[`w_${mid}`].value.trim().replace(",", ".");
+    args.split =
+      mode === "equal"
+        ? { mode, members: ids }
+        : mode === "shares"
+          ? { mode, shares: Object.fromEntries(ids.map((m) => [m, Number(val(m) || 1)])) }
+          : { mode, amounts: Object.fromEntries(ids.map((m) => [m, val(m) || "0"])) };
+  } else if (sheet.dataset.kind === "transfer") {
+    // A transfer's split is the recipient receiving the full amount.
+    const e = await read(view.token, "get_expense", { id });
+    args.split = { mode: "exact", amounts: { [e.split.members[0].id]: args.amount } };
+  }
+  try {
+    if (id) await write(view.token, "update_expense", { id, ...args }, args.description ?? "Transfer");
+    else await write(view.token, "add_expense", args, args.description);
+    sheet.close();
+    refresh();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+// ---------- events ----------
+
+document.addEventListener("input", (ev) => {
+  if (ev.target.closest("#expense-form")) updatePreview();
+});
+document.addEventListener("change", (ev) => {
+  if (ev.target.closest("#expense-form")) updatePreview();
+});
+
+// Save keeps the dialog open until the write succeeds; Cancel/Done close it natively.
+$("#sheet").addEventListener("submit", (ev) => {
+  if (ev.submitter?.value === "save") {
+    ev.preventDefault();
+    saveExpense();
+  }
+});
+
+document.addEventListener("submit", async (ev) => {
+  const form = ev.target;
+  if (form.method === "dialog") return;
+  ev.preventDefault();
+  const f = Object.fromEntries(new FormData(form));
+  try {
+    if (form.id === "create") {
+      const res = await fetch("/api/groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: f.name.trim(),
+          currency: f.currency.trim().toUpperCase(),
+          members: f.members.split(/[,\n]/).map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      saveGroup(data.token, { name: f.name.trim() });
+      location.hash = `#/g/${data.token}`;
+    } else if (form.id === "join") {
+      const m = f.link.match(/(?:#\/g\/)?((?:qck_)?[a-z2-9]{12}\.[a-z2-9]{26})/);
+      if (!m) throw new Error("That doesn't look like a group link");
+      location.hash = `#/g/${m[1]}`;
+    } else if (form.id === "search") {
+      view.q = f.q.trim();
+      refresh();
+    } else if (form.id === "add-member") {
+      await write(view.token, "add_member", { name: f.name.trim() }, `Add ${f.name}`);
+      refresh();
+    } else if (form.id === "rename-group") {
+      await write(view.token, "update_group", { name: f.name.trim() }, "Rename group");
+      refresh();
+    } else if (form.id === "create-key") {
+      const k = await rpc(view.token, "create_key", { label: f.label.trim() });
+      showKey(k);
+      refresh();
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+});
+
+function showKey(k) {
+  const cmd = `claude mcp add --transport http quadricount ${k.mcp_url} --header "Authorization: Bearer ${k.key}"`;
+  const sheet = $("#sheet");
+  sheet.innerHTML = `<form method="dialog" class="sheet">
+    <header><span></span><strong>Key for “${esc(k.label)}”</strong><button class="link strong">Done</button></header>
+    <p>Copy it now. It won't be shown again.</p>
+    <div class="copy"><input readonly value="${esc(k.key)}" /><button type="button" data-action="copy" data-text="${esc(k.key)}">Copy</button></div>
+    <h3>Claude Code</h3>
+    <div class="copy"><textarea readonly rows="3">${esc(cmd)}</textarea><button type="button" data-action="copy" data-text="${esc(cmd)}">Copy</button></div>
+    <h3>Other MCP clients</h3>
+    <p class="muted small">Server URL <code>${esc(k.mcp_url)}</code> with header <code>Authorization: Bearer &lt;key&gt;</code>. If the client can't send headers, use <code>${esc(k.mcp_url)}/&lt;key&gt;</code> and keep that URL secret.</p>
+    <h3>REST</h3>
+    <p class="muted small"><code>GET ${esc(location.origin)}/api</code> describes every operation.</p>
+  </form>`;
+  sheet.dataset.id = "";
+  sheet.showModal();
+}
+
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("[data-action]");
+  if (!btn) return;
+  const { action } = btn.dataset;
+  const token = view.token;
+  try {
+    switch (action) {
+      case "new-expense":
+        return openExpense();
+      case "edit-expense":
+        return openExpense(btn.dataset.id);
+      case "delete-expense":
+        if (!confirm("Delete this expense?")) return;
+        $("#sheet").close();
+        await write(token, "delete_expense", { id: btn.dataset.id }, "Delete expense");
+        toast("Deleted. You can undo it from the Group tab.");
+        return refresh();
+      case "set-me":
+        saveGroup(token, { meId: btn.dataset.id, meName: btn.dataset.name });
+        return refresh();
+      case "forget-me":
+        saveGroup(token, { meId: null, meName: null });
+        location.hash = `#/g/${token}`;
+        return;
+      case "record-transfer": {
+        const t = view.data.settle.transfers[Number(btn.dataset.i)];
+        if (!confirm(`Record that ${t.from.name} paid ${t.to.name} ${fmt(t.amount, view.data.settle.currency)}?`)) return;
+        await write(token, "add_transfer", { from: t.from.id, to: t.to.id, amount: t.amount }, "Transfer");
+        return refresh();
+      }
+      case "rename-member": {
+        const name = prompt("New name", btn.dataset.name);
+        if (!name?.trim()) return;
+        await write(token, "update_member", { member: btn.dataset.id, name: name.trim() }, "Rename");
+        if (groupEntry(token)?.meId === btn.dataset.id) saveGroup(token, { meName: name.trim() });
+        return refresh();
+      }
+      case "archive-member":
+        await write(token, "update_member", { member: btn.dataset.id, archived: btn.dataset.archived !== "1" }, "Archive");
+        return refresh();
+      case "revoke-key":
+        if (!confirm(`Revoke "${btn.dataset.label}"? Agents using it will stop working.`)) return;
+        await rpc(token, "revoke_key", { id: btn.dataset.id });
+        return refresh();
+      case "undo": {
+        const r = await rpc(token, "undo", { seq: Number(btn.dataset.seq) }, uuid());
+        toast(r.warning ?? "Undone");
+        return refresh();
+      }
+      case "share":
+        if (navigator.share) return navigator.share({ title: view.data.group?.name, url: btn.dataset.text }).catch(() => {});
+      // falls through to copy
+      case "copy":
+        await navigator.clipboard.writeText(btn.dataset.text);
+        return toast("Copied");
+      case "forget-group":
+        if (!confirm("Remove this group from this device? Anyone with the link can still open it.")) return;
+        forgetGroup(token);
+        location.hash = "#/";
+        return;
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+});
+
+function logo() {
+  return `<img src="/icon.svg" alt="" width="28" height="28" />`;
+}
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
+updateBanner();
+route();
+flush();

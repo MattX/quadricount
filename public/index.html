@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Quadricount</title>
+    <meta name="description" content="Split shared expenses with friends, and let your agents do the bookkeeping." />
+    <meta name="theme-color" content="#0f766e" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="banner" hidden></div>
+    <main id="app" aria-live="polite"></main>
+    <dialog id="sheet"></dialog>
+    <div id="toast" role="status" hidden></div>
+    <datalist id="currencies">
+      <option>EUR</option><option>USD</option><option>GBP</option><option>CHF</option>
+      <option>JPY</option><option>CAD</option><option>AUD</option><option>SEK</option>
+      <option>NOK</option><option>DKK</option><option>PLN</option><option>CZK</option>
+      <option>HUF</option><option>MXN</option><option>BRL</option><option>THB</option>
+    </datalist>
+  </body>
+</html>
