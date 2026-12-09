@@ -18,5 +18,7 @@
     "bindings": [{ "name": "GROUP", "class_name": "GroupDO" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GroupDO"] }],
+  // ECB rates. Overridable (wrangler dev --var FX_API:...) to test provider outages.
+  "vars": { "FX_API": "https://api.frankfurter.dev/v1" },
   "observability": { "enabled": true }
 }

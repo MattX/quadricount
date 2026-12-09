@@ -62,7 +62,7 @@ function forgetGroup(token) {
   store.set("qc.groups", groups().filter((g) => g.token !== token));
 }
 
-// ---------- API, with offline cache and write queue ----------
+// ---------- API, with offline cache ----------
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -76,7 +76,12 @@ async function rpc(token, op, args = {}, idem) {
   const me = groupEntry(token)?.meName;
   if (me) headers["X-Actor"] = encodeURIComponent(me);
   if (idem) headers["Idempotency-Key"] = idem;
-  const res = await fetch(`/api/rpc/${op}`, { method: "POST", headers, body: JSON.stringify(args) });
+  const res = await fetch(`/api/rpc/${op}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(20_000), // a hung request would hold up the outbox
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, data.error || res.statusText);
   return data;
@@ -97,65 +102,111 @@ async function read(token, op, args = {}) {
   }
 }
 
-const queue = () => store.get("qc.queue", []);
-
 /**
  * Failures worth retrying later with the same idempotency key: no network, timeouts,
  * rate limits, server errors. Anything else (bad input, revoked link) won't fix itself.
  */
 const retryable = (e) => !(e instanceof ApiError) || e.status === 408 || e.status === 429 || e.status >= 500;
 
-/** Write: sent now if possible, otherwise queued with its idempotency key and replayed later. */
+// ---------- outbox: every write, in the order it was made ----------
+//
+// Every write goes through one outbox shared by all tabs, and is sent from it in order, so
+// a change can never overtake an earlier one that is still waiting. Each write is its own
+// IndexedDB record under an auto-increment key: adding and acknowledging are single atomic
+// operations (no read-modify-write of a shared list), and key order is the order made.
+
+const outboxDB = new Promise((resolve, reject) => {
+  const req = indexedDB.open("qc", 1);
+  req.onupgradeneeded = () => req.result.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true });
+  req.onsuccess = () => resolve(req.result);
+  req.onerror = () => reject(req.error);
+});
+async function outboxTx(mode, fn) {
+  const db = await outboxDB;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("outbox", mode);
+    const req = fn(tx.objectStore("outbox"));
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
+}
+const outbox = {
+  add: (item) => outboxTx("readwrite", (s) => s.add(item)), // resolves to the new seq
+  first: () => outboxTx("readonly", (s) => s.getAll(null, 1)).then((r) => r[0]),
+  all: () => outboxTx("readonly", (s) => s.getAll()),
+  remove: (seq) => outboxTx("readwrite", (s) => s.delete(seq)),
+};
+
+/** Synchronous copy of the outbox, for rendering; kept current across tabs. */
+let pending = [];
+const outboxChannel = new BroadcastChannel("qc-outbox");
+async function syncOutbox() {
+  const shown = (list) => list.filter((q) => q.token === view.token && q.op === "add_expense").map((q) => q.seq).join();
+  const before = shown(pending);
+  pending = await outbox.all();
+  updateBanner();
+  // Re-render only when the "waiting to sync" rows changed, so typing isn't interrupted.
+  if (view.token && view.tab === "expenses" && shown(pending) !== before) renderGroup();
+}
+outboxChannel.onmessage = syncOutbox;
+const outboxChanged = () => (outboxChannel.postMessage(0), syncOutbox());
+
+/**
+ * Write: added to the outbox, then sent along with anything queued before it. Returns the
+ * result if it went through now, null if it is waiting (offline, server down) or another
+ * tab sent it; throws if the server rejected it.
+ */
 async function write(token, op, args, label) {
-  const idem = uuid();
-  try {
-    return await rpc(token, op, args, idem);
-  } catch (e) {
-    if (!retryable(e)) throw e;
-    store.set("qc.queue", [...queue(), { token, op, args, idem, label, at: Date.now() }]);
-    toast(e instanceof ApiError ? "Server unavailable: saved, will retry" : "Offline: saved, will sync when you're back online");
-    updateBanner();
-    return null;
+  const seq = await outbox.add({ token, op, args, label, idem: uuid(), at: Date.now() });
+  outboxChanged();
+  const { done, stalled } = await drain(seq, true);
+  const own = done.get(seq);
+  if (own && "error" in own) throw own.error;
+  if (own) return own.result;
+  if (stalled) {
+    toast(stalled instanceof ApiError ? "Server unavailable: saved, will retry" : "Offline: saved, will sync when you're back online");
   }
+  return null;
 }
 
 /**
- * Remove one entry, by its idempotency key, from the queue as it is now. Other tabs share
- * the queue (localStorage), so it may have changed while a request was in flight.
+ * Send queued writes in order until the outbox is empty or one fails in a way worth
+ * retrying, which stops the drain so nothing behind it goes first. One tab drains at a
+ * time; write() waits its turn, the periodic flush skips if another tab is at it.
  */
-const unqueue = (idem) => store.set("qc.queue", queue().filter((q) => q.idem !== idem));
-
-let flushing = false;
-async function flush() {
-  if (flushing || !queue().length) return;
-  flushing = true;
-  try {
-    // One tab replays at a time; a tab that finds the lock taken skips this round.
-    if (navigator.locks) await navigator.locks.request("qc-flush", { ifAvailable: true }, (lock) => lock && replay());
-    else await replay();
-  } finally {
-    flushing = false;
-    updateBanner();
-    if (view.token) refresh();
+let drainChain = Promise.resolve(); // stands in for the lock in browsers without Web Locks
+function drain(own, wait) {
+  const run = () => replay(own);
+  if (navigator.locks) {
+    return navigator.locks.request("qc-outbox", { ifAvailable: !wait }, (lock) => (lock ? run() : { done: new Map() }));
   }
+  return (drainChain = drainChain.then(run, run));
 }
 
-async function replay() {
-  for (let item; (item = queue()[0]); ) {
+async function replay(own) {
+  const done = new Map();
+  for (let item; (item = await outbox.first()); ) {
     try {
-      await rpc(item.token, item.op, item.args, item.idem);
+      done.set(item.seq, { result: await rpc(item.token, item.op, item.args, item.idem) });
     } catch (e) {
-      if (retryable(e)) return; // keep it, with its idempotency key, for the next attempt
-      toast(`Couldn't sync "${item.label}": ${e.message}`);
+      if (retryable(e)) return { done, stalled: e }; // kept, with its idempotency key
+      done.set(item.seq, { error: e });
+      if (item.seq !== own) toast(`Couldn't sync "${item.label}": ${e.message}`);
     }
-    unqueue(item.idem);
+    await outbox.remove(item.seq);
+    outboxChanged();
   }
+  return { done };
 }
 
-addEventListener("storage", (e) => e.key === "qc.queue" && updateBanner());
+async function flush() {
+  if (!(await outbox.first())) return;
+  const { done } = await drain(null, false);
+  if (done.size && view.token) refresh();
+}
 
 function updateBanner() {
-  const n = queue().length;
+  const n = pending.length;
   const el = $("#banner");
   el.hidden = n === 0 && navigator.onLine;
   el.textContent = n
@@ -362,7 +413,7 @@ function whoAreYou(g) {
 function expensesTab(g, entry) {
   const meId = entry.meId;
   const items = view.data.expenses?.items ?? [];
-  const pending = queue().filter((q) => q.token === view.token && q.op === "add_expense");
+  const queued = pending.filter((q) => q.token === view.token && q.op === "add_expense");
   let lastDate = "";
   const rows = items
     .map((e) => {
@@ -390,7 +441,7 @@ function expensesTab(g, entry) {
   return `
     ${!meId ? whoAreYou(g) : ""}
     <form id="search" class="search"><input type="search" name="q" value="${esc(view.q)}" placeholder="Search expenses" /></form>
-    ${pending.map((p) => `<div class="row pending"><span class="main"><span class="title">${esc(p.label)}</span><small>waiting to sync</small></span></div>`).join("")}
+    ${queued.map((p) => `<div class="row pending"><span class="main"><span class="title">${esc(p.label)}</span><small>waiting to sync</small></span></div>`).join("")}
     ${rows ? `<ul class="list">${rows}</ul>` : `<p class="empty">${view.q ? "Nothing matches." : "No expenses yet. Tap + to add one."}</p>`}`;
 }
 
@@ -748,8 +799,8 @@ document.addEventListener("click", async (ev) => {
         await rpc(token, "revoke_key", { id: btn.dataset.id });
         return refresh();
       case "undo": {
-        const r = await rpc(token, "undo", { seq: Number(btn.dataset.seq) }, uuid());
-        toast(r.warning ?? "Undone");
+        const r = await write(token, "undo", { seq: Number(btn.dataset.seq) }, "Undo");
+        if (r) toast(r.warning ?? "Undone");
         return refresh();
       }
       case "share":
@@ -774,6 +825,6 @@ function logo() {
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
-updateBanner();
 route();
+syncOutbox();
 flush();

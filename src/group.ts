@@ -564,21 +564,28 @@ export class GroupDO extends DurableObject<Env> {
     return rate;
   }
 
+  /**
+   * Fetch an ECB rate. The provider not having one (404) is the caller's to fix: it can pass
+   * fx_rate. The provider being down or slow is ours, and temporary: 503, so clients retry.
+   */
   private async loadRate(from: string, to: string, date: string): Promise<void> {
     const day = date >= today() ? "latest" : date;
+    const hint = `pass fx_rate (units of ${to} per 1 ${from})`;
+    let res: Response;
     try {
-      const res = await fetch(`https://api.frankfurter.dev/v1/${day}?base=${from}&symbols=${to}`);
-      if (!res.ok) throw new Error(String(res.status));
-      const body = (await res.json()) as { rates?: Record<string, number> };
-      const rate = body.rates?.[to];
-      if (!rate) throw new Error("no rate");
-      this.fxCache.set(`${from}${to}${date}`, rate);
+      res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
+        signal: AbortSignal.timeout(10_000),
+      });
     } catch {
-      throw new ApiError(
-        400,
-        `Could not fetch an exchange rate for ${from}->${to}; pass fx_rate (units of ${to} per 1 ${from})`,
-      );
+      throw new ApiError(503, `The exchange-rate service is unreachable; retry later or ${hint}`);
     }
+    if (res.status === 429 || res.status >= 500) {
+      throw new ApiError(503, `The exchange-rate service is unavailable (${res.status}); retry later or ${hint}`);
+    }
+    const body = res.ok ? ((await res.json().catch(() => ({}))) as { rates?: Record<string, number> }) : {};
+    const rate = body.rates?.[to];
+    if (!rate) throw new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
+    this.fxCache.set(`${from}${to}${date}`, rate);
   }
 
   /** Validate input and compute the stored form of an expense (new or edited). */
