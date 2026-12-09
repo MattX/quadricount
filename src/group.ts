@@ -32,6 +32,24 @@ export const createGroupInput = z.object({
   members: z.array(z.string().min(1).max(60)).max(100).default([]),
 });
 
+/** Thrown inside a write when an exchange rate isn't cached: `transact` fetches it and retries. */
+class NeedRate extends Error {
+  constructor(
+    public from: string,
+    public to: string,
+    public date: string,
+  ) {
+    super(`Exchange rate ${from}->${to} on ${date} not loaded`);
+  }
+}
+
+/** Thrown to roll back a dry run; carries what the write would have returned. */
+class Rollback extends Error {
+  constructor(public value: unknown) {
+    super("rollback");
+  }
+}
+
 class ApiError extends Error {
   constructor(
     public status: number,
@@ -95,9 +113,18 @@ interface Ctx {
   actor: string;
   role: "share" | "agent";
   origin: string;
+  /** Output of the op's preparer, which runs before the transaction (e.g. a hashed secret). */
+  prepared?: unknown;
 }
 
-type Handlers = { [N in OpName]: (args: OpArgs<N>, ctx: Ctx) => unknown | Promise<unknown> };
+/**
+ * Handlers are synchronous on purpose: a write reads and changes state with no `await` in
+ * between, so no other request can interleave (see `transact`).
+ */
+type Handlers = { [N in OpName]: (args: OpArgs<N>, ctx: Ctx) => unknown };
+
+/** Async work a write needs that must not depend on group state, done before the transaction. */
+type Preparers = { [N in OpName]?: () => Promise<unknown> };
 
 const SCHEMA = `
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -210,43 +237,99 @@ export class GroupDO extends DurableObject<Env> {
         origin: opts.origin ?? "",
       };
 
-      const idemKey = def.write
-        ? opts.idempotencyKey ?? (args.idempotency_key as string | undefined)
-        : undefined;
-      if (idemKey) {
-        const hit = this.sql
-          .exec<{ op: string; response: string }>(
-            "SELECT op, response FROM idempotency WHERE key = ?",
-            idemKey,
-          )
-          .toArray()[0];
-        if (hit) {
-          if (hit.op !== opName) {
-            throw new ApiError(409, `Idempotency key already used for "${hit.op}"`);
-          }
-          return JSON.parse(hit.response);
-        }
-      }
-
-      this.changed = false;
       const handler = this.handlers[opName] as (a: unknown, c: Ctx) => unknown;
-      const data = await handler(args, ctx);
+      if (!def.write) return handler(args, ctx);
 
-      if (idemKey && !args.dry_run) {
-        this.sql.exec(
-          "INSERT OR REPLACE INTO idempotency (key, op, response, at) VALUES (?, ?, ?, ?)",
-          idemKey,
-          opName,
-          JSON.stringify(data),
-          now(),
-        );
-        if (Math.random() < 0.05) {
-          const cutoff = new Date(Date.now() - 2 * 86400_000).toISOString();
-          this.sql.exec("DELETE FROM idempotency WHERE at < ?", cutoff);
+      ctx.prepared = await this.preparers[opName]?.();
+      const dryRun = args.dry_run === true;
+      const idemKey = dryRun
+        ? undefined
+        : opts.idempotencyKey ?? (args.idempotency_key as string | undefined);
+      const data = await this.transact(() => {
+        // The idempotency check, the write and the stored response commit together.
+        if (idemKey) {
+          const hit = this.sql
+            .exec<{ op: string; response: string }>(
+              "SELECT op, response FROM idempotency WHERE key = ?",
+              idemKey,
+            )
+            .toArray()[0];
+          if (hit) {
+            if (hit.op !== opName) {
+              throw new ApiError(409, `Idempotency key already used for "${hit.op}"`);
+            }
+            return JSON.parse(hit.response);
+          }
         }
-      }
+        const result = handler(args, ctx);
+        if (dryRun) throw new Rollback({ dry_run: true, result });
+        if (idemKey) {
+          this.sql.exec(
+            "INSERT INTO idempotency (key, op, response, at) VALUES (?, ?, ?, ?)",
+            idemKey,
+            opName,
+            JSON.stringify(result),
+            now(),
+          );
+        }
+        return result;
+      });
       if (this.changed) this.broadcast();
+      if (Math.random() < 0.02) {
+        // Keep keys long enough for a phone to come back online and replay its queue.
+        const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString();
+        this.sql.exec("DELETE FROM idempotency WHERE at < ?", cutoff);
+      }
       return data;
+    });
+  }
+
+  /**
+   * Run a write as one synchronous SQLite transaction. Because nothing in `fn` awaits,
+   * no other request can run between its reads and its writes. When it needs an exchange
+   * rate that isn't cached, it throws NeedRate: the transaction rolls back, the rate is
+   * fetched (requests may interleave here, but nothing has been read yet), and `fn` runs
+   * again from scratch against current state.
+   */
+  private async transact<T>(fn: () => T): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      this.changed = false;
+      try {
+        return this.ctx.storage.transactionSync(fn);
+      } catch (e) {
+        this.changed = false;
+        if (e instanceof Rollback) return e.value as T;
+        if (e instanceof NeedRate && attempt < 4) {
+          await this.loadRate(e.from, e.to, e.date);
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  private preparers: Preparers = {
+    create_key: async () => {
+      const secret = newSecret();
+      return { secret, hash: await hashSecret(secret) };
+    },
+  };
+
+  /** WebSocket tickets: ticket -> expiry (ms). Kept in memory; a lost ticket just means a retry. */
+  private tickets = new Map<string, number>();
+
+  /**
+   * Browsers can't send headers when opening a WebSocket, and URLs end up in logs, so the
+   * client trades its token (sent in a header) for a single-use ticket that expires in 60s.
+   */
+  async issueTicket(secret: string): Promise<Result<{ ticket: string }>> {
+    return this.guard(async () => {
+      await this.authenticate(secret);
+      const t = Date.now();
+      for (const [k, exp] of this.tickets) if (exp < t) this.tickets.delete(k);
+      const ticket = newSecret();
+      this.tickets.set(ticket, t + 60_000);
+      return { ticket };
     });
   }
 
@@ -255,9 +338,12 @@ export class GroupDO extends DurableObject<Env> {
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected a WebSocket", { status: 426 });
     }
-    const secret = new URL(request.url).searchParams.get("secret") ?? "";
-    const r = await this.guard(() => this.authenticate(secret));
-    if (!r.ok) return new Response(r.error, { status: r.status });
+    const ticket = new URL(request.url).searchParams.get("ticket") ?? "";
+    const expires = this.tickets.get(ticket);
+    this.tickets.delete(ticket);
+    if (!expires || expires < Date.now()) {
+      return new Response("Invalid or expired ticket", { status: 401 });
+    }
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -398,7 +484,25 @@ export class GroupDO extends DurableObject<Env> {
     return snap;
   }
 
-  private writeExpense({ row, splits }: ExpenseSnap) {
+  /** Invariants every stored expense satisfies, whichever path wrote it. */
+  private assertValid({ row, splits }: ExpenseSnap) {
+    const fail = (msg: string): never => {
+      throw new ApiError(400, msg);
+    };
+    if (!(row.amount > 0) || !(row.amount_base > 0)) fail("Amount must be greater than zero");
+    if (splits.length === 0) fail("The split has no members");
+    if (splits.reduce((a, x) => a + x.owed, 0) !== row.amount_base) fail("Split does not add up to the amount");
+    const ids = new Set(this.members().map((m) => m.id));
+    if (!ids.has(row.paid_by) || splits.some((x) => !ids.has(x.member_id))) fail("Unknown member");
+    if (row.kind === "transfer") {
+      if (splits.length !== 1) fail("A transfer has exactly one recipient");
+      if (splits[0].member_id === row.paid_by) fail("A transfer needs two different members");
+    }
+  }
+
+  private writeExpense(snap: ExpenseSnap) {
+    this.assertValid(snap);
+    const { row, splits } = snap;
     this.sql.exec(
       `INSERT OR REPLACE INTO expenses (id, kind, description, amount, currency, fx_rate, fx_source,
         amount_base, paid_by, split_mode, date, category, notes, created_at, updated_at, created_by, deleted_at)
@@ -433,19 +537,22 @@ export class GroupDO extends DurableObject<Env> {
     }
   }
 
-  private async fxRate(from: string, to: string, date: string): Promise<number> {
+  /** A cached rate, or NeedRate so `transact` loads it and retries. Never awaits. */
+  private fxRate(from: string, to: string, date: string): number {
+    const rate = this.fxCache.get(`${from}${to}${date}`);
+    if (rate === undefined) throw new NeedRate(from, to, date);
+    return rate;
+  }
+
+  private async loadRate(from: string, to: string, date: string): Promise<void> {
     const day = date >= today() ? "latest" : date;
-    const key = `${from}${to}${day}`;
-    const cached = this.fxCache.get(key);
-    if (cached) return cached;
     try {
       const res = await fetch(`https://api.frankfurter.dev/v1/${day}?base=${from}&symbols=${to}`);
       if (!res.ok) throw new Error(String(res.status));
       const body = (await res.json()) as { rates?: Record<string, number> };
       const rate = body.rates?.[to];
       if (!rate) throw new Error("no rate");
-      this.fxCache.set(key, rate);
-      return rate;
+      this.fxCache.set(`${from}${to}${date}`, rate);
     } catch {
       throw new ApiError(
         400,
@@ -455,7 +562,7 @@ export class GroupDO extends DurableObject<Env> {
   }
 
   /** Validate input and compute the stored form of an expense (new or edited). */
-  private async prepareExpense(
+  private buildExpense(
     input: {
       kind?: "expense" | "transfer";
       description?: string;
@@ -463,6 +570,8 @@ export class GroupDO extends DurableObject<Env> {
       currency?: string;
       fx_rate?: number;
       paid_by?: string;
+      /** Transfers only: who received the money. */
+      to?: string;
       split?: SplitInput;
       date?: string;
       category?: string | null;
@@ -470,10 +579,11 @@ export class GroupDO extends DurableObject<Env> {
     },
     ctx: Ctx,
     existing?: ExpenseSnap,
-  ): Promise<ExpenseSnap> {
+  ): ExpenseSnap {
     const prev = existing?.row;
     const base = this.base;
     const all = this.members();
+    const kind = input.kind ?? prev?.kind ?? "expense";
     const cur = input.currency ?? prev?.currency ?? base;
     minorUnits(cur);
     const date = input.date ?? prev?.date ?? today();
@@ -497,7 +607,7 @@ export class GroupDO extends DurableObject<Env> {
         fx_rate = prev.fx_rate;
         fx_source = prev.fx_source;
       } else {
-        fx_rate = await this.fxRate(cur, base, date);
+        fx_rate = this.fxRate(cur, base, date);
         fx_source = "ecb";
       }
     }
@@ -512,7 +622,15 @@ export class GroupDO extends DurableObject<Env> {
     let mode: ExpenseRow["split_mode"];
     let entries: { member_id: string; input: number }[];
     const split = input.split;
-    if (split) {
+    if (kind === "transfer") {
+      if (split) throw new ApiError(400, "A transfer has no split; set `to` to change who received the money");
+      const to = input.to ? this.resolveMember(input.to, all).id : existing?.splits[0]?.member_id;
+      if (!to) throw new ApiError(400, "`to` is required for a transfer");
+      mode = "exact";
+      entries = [{ member_id: to, input: amount }];
+    } else if (input.to) {
+      throw new ApiError(400, "`to` only applies to transfers");
+    } else if (split) {
       mode = split.mode;
       const pairs: [string, number][] =
         split.mode === "equal"
@@ -553,7 +671,6 @@ export class GroupDO extends DurableObject<Env> {
     );
 
     const at = now();
-    const kind = input.kind ?? prev?.kind ?? "expense";
     const description = (input.description ?? prev?.description ?? "").trim();
     if (!description) throw new ApiError(400, "`description` is required");
     return {
@@ -680,11 +797,9 @@ export class GroupDO extends DurableObject<Env> {
         if (n > 0) throw new ApiError(409, "Cannot change the currency of a group that has expenses");
       }
       const after = { name: args.name ?? before.name, currency: args.currency ?? before.currency };
-      this.ctx.storage.transactionSync(() => {
-        this.setMeta("name", after.name);
-        this.setMeta("currency", after.currency);
-        this.log(ctx.actor, "update_group", "group", null, `Updated group settings`, before, after);
-      });
+      this.setMeta("name", after.name);
+      this.setMeta("currency", after.currency);
+      this.log(ctx.actor, "update_group", "group", null, `Updated group settings`, before, after);
       return this.handlers.get_group({}, ctx);
     },
 
@@ -692,10 +807,8 @@ export class GroupDO extends DurableObject<Env> {
       this.assertUniqueName(args.name);
       const pos = this.sql.exec<{ p: number }>("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM members").one().p;
       const m: MemberRow = { id: newId("m"), name: args.name.trim(), archived: 0, position: pos, created_at: now() };
-      this.ctx.storage.transactionSync(() => {
-        this.writeMember(m);
-        this.log(ctx.actor, "add_member", "member", m.id, `Added ${m.name}`, null, m);
-      });
+      this.writeMember(m);
+      this.log(ctx.actor, "add_member", "member", m.id, `Added ${m.name}`, null, m);
       return { id: m.id, name: m.name, archived: false };
     },
 
@@ -707,10 +820,8 @@ export class GroupDO extends DurableObject<Env> {
         name: args.name?.trim() ?? before.name,
         archived: args.archived === undefined ? before.archived : args.archived ? 1 : 0,
       };
-      this.ctx.storage.transactionSync(() => {
-        this.writeMember(after);
-        this.log(ctx.actor, "update_member", "member", after.id, `Updated ${after.name}`, before, after);
-      });
+      this.writeMember(after);
+      this.log(ctx.actor, "update_member", "member", after.id, `Updated ${after.name}`, before, after);
       return { id: after.id, name: after.name, archived: !!after.archived };
     },
 
@@ -766,29 +877,19 @@ export class GroupDO extends DurableObject<Env> {
 
     get_expense: (args) => this.expenseOut(this.mustLoadExpense(args.id)),
 
-    add_expense: async (args, ctx) => {
-      const snap = await this.prepareExpense({ ...args, kind: "expense" }, ctx);
-      if (args.dry_run) return { dry_run: true, expense: this.expenseOut(snap) };
-      this.ctx.storage.transactionSync(() => {
-        this.writeExpense(snap);
-        this.log(ctx.actor, "add_expense", "expense", snap.row.id, `Added ${this.describeExpense(snap)}`, null, snap);
-      });
+    add_expense: (args, ctx) => {
+      const snap = this.buildExpense({ ...args, kind: "expense" }, ctx);
+      this.writeExpense(snap);
+      this.log(ctx.actor, "add_expense", "expense", snap.row.id, `Added ${this.describeExpense(snap)}`, null, snap);
       return this.expenseOut(snap);
     },
 
-    update_expense: async (args, ctx) => {
+    update_expense: (args, ctx) => {
       const before = this.mustLoadExpense(args.id);
       if (before.row.deleted_at) throw new ApiError(409, "This expense is deleted; `undo` its deletion first");
-      const after = await this.prepareExpense(args, ctx, before);
-      if (args.dry_run) return { dry_run: true, expense: this.expenseOut(after) };
-      // prepareExpense may await an FX fetch, letting other requests in: refuse to clobber them.
-      if (this.loadExpense(args.id)?.row.updated_at !== before.row.updated_at) {
-        throw new ApiError(409, "The expense changed while you were editing it; read it again and retry");
-      }
-      this.ctx.storage.transactionSync(() => {
-        this.writeExpense(after);
-        this.log(ctx.actor, "update_expense", "expense", after.row.id, `Edited ${this.describeExpense(after)}`, before, after);
-      });
+      const after = this.buildExpense(args, ctx, before);
+      this.writeExpense(after);
+      this.log(ctx.actor, "update_expense", "expense", after.row.id, `Edited ${this.describeExpense(after)}`, before, after);
       return this.expenseOut(after);
     },
 
@@ -796,19 +897,16 @@ export class GroupDO extends DurableObject<Env> {
       const before = this.mustLoadExpense(args.id);
       if (before.row.deleted_at) return { id: args.id, deleted: true };
       const after: ExpenseSnap = { ...before, row: { ...before.row, deleted_at: now() } };
-      const seq = this.ctx.storage.transactionSync(() => {
-        this.writeExpense(after);
-        return this.log(ctx.actor, "delete_expense", "expense", args.id, `Deleted ${this.describeExpense(before)}`, before, after);
-      });
+      this.writeExpense(after);
+      const seq = this.log(ctx.actor, "delete_expense", "expense", args.id, `Deleted ${this.describeExpense(before)}`, before, after);
       return { id: args.id, deleted: true, undo_seq: seq };
     },
 
-    add_transfer: async (args, ctx) => {
+    add_transfer: (args, ctx) => {
       const all = this.members();
       const from = this.resolveMember(args.from, all);
       const to = this.resolveMember(args.to, all);
-      if (from.id === to.id) throw new ApiError(400, "A transfer needs two different members");
-      const snap = await this.prepareExpense(
+      const snap = this.buildExpense(
         {
           kind: "transfer",
           description: args.description || `${from.name} → ${to.name}`,
@@ -816,15 +914,13 @@ export class GroupDO extends DurableObject<Env> {
           currency: args.currency,
           fx_rate: args.fx_rate,
           paid_by: from.id,
-          split: { mode: "exact", amounts: { [to.id]: args.amount } },
+          to: to.id,
           date: args.date,
         },
         ctx,
       );
-      this.ctx.storage.transactionSync(() => {
-        this.writeExpense(snap);
-        this.log(ctx.actor, "add_transfer", "expense", snap.row.id, `Recorded: ${this.describeExpense(snap)} to ${to.name}`, null, snap);
-      });
+      this.writeExpense(snap);
+      this.log(ctx.actor, "add_transfer", "expense", snap.row.id, `Recorded: ${this.describeExpense(snap)} to ${to.name}`, null, snap);
       return this.expenseOut(snap);
     },
 
@@ -905,29 +1001,23 @@ export class GroupDO extends DurableObject<Env> {
         const current = this.mustLoadExpense(entry.entity_id!);
         const target: ExpenseSnap = before ?? { ...current, row: { ...current.row, deleted_at: now() } };
         target.row.updated_at = now();
-        seq = this.ctx.storage.transactionSync(() => {
-          this.writeExpense(target);
-          return this.log(ctx.actor, "undo", "expense", entry.entity_id, summary, current, target);
-        });
+        this.writeExpense(target);
+        seq = this.log(ctx.actor, "undo", "expense", entry.entity_id, summary, current, target);
       } else if (entry.entity === "member") {
         const current = this.resolveMember(entry.entity_id!);
         const target: MemberRow = before ?? { ...current, archived: 1 };
         if (target.name !== current.name) this.assertUniqueName(target.name, target.id);
-        seq = this.ctx.storage.transactionSync(() => {
-          this.writeMember(target);
-          return this.log(ctx.actor, "undo", "member", entry.entity_id, summary, current, target);
-        });
+        this.writeMember(target);
+        seq = this.log(ctx.actor, "undo", "member", entry.entity_id, summary, current, target);
       } else if (entry.entity === "group" && before) {
         const current = { name: this.meta("name"), currency: this.base };
         if (before.currency !== current.currency) {
           const n = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM expenses").one().n;
           if (n > 0) throw new ApiError(409, "Cannot restore the old currency now that the group has expenses");
         }
-        seq = this.ctx.storage.transactionSync(() => {
-          this.setMeta("name", before.name);
-          this.setMeta("currency", before.currency);
-          return this.log(ctx.actor, "undo", "group", null, summary, current, before);
-        });
+        this.setMeta("name", before.name);
+        this.setMeta("currency", before.currency);
+        seq = this.log(ctx.actor, "undo", "group", null, summary, current, before);
       } else {
         throw new ApiError(400, `Log entry #${entry.seq} cannot be undone`);
       }
@@ -947,14 +1037,14 @@ export class GroupDO extends DurableObject<Env> {
         .map(({ hash, role, ...t }) => t),
     }),
 
-    create_key: async (args, ctx) => {
+    create_key: (args, ctx) => {
       const id = newId("k");
-      const secret = newSecret();
+      const { secret, hash } = ctx.prepared as { secret: string; hash: string };
       this.sql.exec(
         "INSERT INTO tokens (id, label, role, hash, created_at) VALUES (?, ?, 'agent', ?, ?)",
         id,
         args.label,
-        await hashSecret(secret),
+        hash,
         now(),
       );
       this.log(ctx.actor, "create_key", "key", id, `Created agent key "${args.label}"`, null, null);

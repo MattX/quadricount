@@ -17,9 +17,11 @@ MCP  /mcp              ─┘                                   └─ SQLite: m
                                                                log, tokens, idempotency
 ```
 
-- **One Durable Object per group**, using its built-in SQLite. Writes to a group are serialized, so balances never race. The object also holds the WebSocket connections that push live updates.
+- **One Durable Object per group**, using its built-in SQLite. The object also holds the WebSocket connections that push live updates.
+- **Every write is one synchronous transaction.** A Durable Object only serializes requests between `await`s, so write handlers never await. The idempotency check, the change, the log entry and the stored response all commit together. A write that needs an exchange rate it hasn't cached throws `NeedRate`: the transaction rolls back, the rate is fetched, and the write runs again from scratch. `dry_run` runs the real write and then rolls it back (`transact` in `src/group.ts`).
+- **Invariants are checked on every expense write**, including `undo`: splits sum to the amount, and a transfer has exactly one recipient who isn't the sender.
 - **`src/ops.ts`** defines every operation once (zod schema + description). REST routes, `POST /api/rpc/<op>`, the MCP tool list and `GET /api` docs are all generated from it.
-- **Money** is stored in integer minor units (cents). Splits use largest-remainder rounding, so they always add up exactly (`src/money.ts`). Foreign-currency expenses are converted with a rate saved on the expense: either one you pass, or the ECB rate for that date from frankfurter.dev.
+- **Money** is stored in integer minor units (cents). Currency conversion and splitting use exact decimal arithmetic (BigInt), with half-up rounding and largest-remainder allocation, so splits always add up exactly (`src/money.ts`). Foreign-currency expenses are converted with a rate saved on the expense: either one you pass, or the ECB rate for that date from frankfurter.dev.
 - **Tokens** look like `<groupId>.<secret>` (share link) or `qck_<groupId>.<secret>` (agent key). Only SHA-256 hashes are stored.
 
 ## Develop
@@ -28,7 +30,8 @@ MCP  /mcp              ─┘                                   └─ SQLite: m
 npm install
 npm run dev          # http://localhost:8787
 npm test             # unit tests for the money logic
-npm run smoke        # end-to-end API/MCP/WebSocket checks against the dev server
+npm run smoke        # end-to-end checks against the dev server, including concurrency races
+                     # (KEEP_GOING=1 npm run smoke -- <url> to see every failure)
 npm run typecheck
 ```
 
@@ -50,7 +53,7 @@ claude mcp add --transport http quadricount https://<your-worker>/mcp \
   --header "Authorization: Bearer qck_..."
 ```
 
-For clients that can't send headers, use `https://<your-worker>/mcp/<key>` as the server URL. Keep that URL secret, because it contains the key.
+Keys are only accepted in the `Authorization` header, never in the URL, because request URLs end up in logs.
 
 Agent keys can do everything except manage keys. Their changes appear in the history as `<label> (agent)` and get an "agent" badge in the expense list.
 
@@ -72,7 +75,8 @@ Agent keys can do everything except manage keys. Their changes appear in the his
 | `GET /api/balances`, `GET /api/settle-up` | |
 | `GET /api/log`, `POST /api/undo` | `{seq}` |
 | `GET/POST /api/keys`, `DELETE /api/keys/:id` | share link only |
-| `GET /api/ws?token=` | WebSocket; receives `{"type":"changed"}` |
+| `POST /api/ws-ticket` | single-use WebSocket ticket, valid 60s |
+| `GET /api/ws?ticket=` | WebSocket; receives `{"type":"changed"}` |
 
 How requests work:
 - Members can be referenced by id or by name (case-insensitive).
@@ -86,10 +90,13 @@ curl -X POST https://<worker>/api/expenses -H "Authorization: Bearer $TOKEN" -H 
   -d '{"description":"Dinner","amount":"84.20","paid_by":"Alice","split":{"mode":"shares","shares":{"Alice":2,"Bob":1}}}'
 ```
 
-Split modes: `{"mode":"equal","members":[..]}` (defaults to everyone), `{"mode":"shares","shares":{name: weight}}`, `{"mode":"exact","amounts":{name: "12.50"}}`.
+Split modes: `{"mode":"equal","members":[..]}` (defaults to everyone), `{"mode":"shares","shares":{name: weight}}`, `{"mode":"exact","amounts":{name: "12.50"}}`. Transfers have no split: edit `paid_by` (the sender) and `to` (the recipient).
+
+Unknown fields are rejected rather than ignored, so a misspelled field is an error, not a silent default.
 
 ## Not done yet
 
+- **OAuth for MCP**: needed for clients that can't send an `Authorization` header (claude.ai custom connectors, for example).
 - **Abuse protection**: `POST /api/groups` has no auth. Before sharing the URL widely, add a [rate-limit binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) or Turnstile.
 - **One key for several groups**: each agent key is scoped to one group. For one agent working across all your groups, add a small "account" Durable Object that holds several group tokens.
 - **Missing features**: negative amounts (income or refunds), receipt photos (R2), CSV export, import from Tricount or Splitwise.

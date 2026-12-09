@@ -101,15 +101,21 @@ async function read(token, op, args = {}) {
 
 const queue = () => store.get("qc.queue", []);
 
+/**
+ * Failures worth retrying later with the same idempotency key: no network, timeouts,
+ * rate limits, server errors. Anything else (bad input, revoked link) won't fix itself.
+ */
+const retryable = (e) => !(e instanceof ApiError) || e.status === 408 || e.status === 429 || e.status >= 500;
+
 /** Write: sent now if possible, otherwise queued with its idempotency key and replayed later. */
 async function write(token, op, args, label) {
   const idem = uuid();
   try {
     return await rpc(token, op, args, idem);
   } catch (e) {
-    if (e instanceof ApiError) throw e;
+    if (!retryable(e)) throw e;
     store.set("qc.queue", [...queue(), { token, op, args, idem, label, at: Date.now() }]);
-    toast("Offline: saved, will sync when you're back online");
+    toast(e instanceof ApiError ? "Server unavailable: saved, will retry" : "Offline: saved, will sync when you're back online");
     updateBanner();
     return null;
   }
@@ -125,7 +131,7 @@ async function flush() {
       try {
         await rpc(item.token, item.op, item.args, item.idem);
       } catch (e) {
-        if (!(e instanceof ApiError)) break; // still offline
+        if (retryable(e)) break; // keep it, with its idempotency key, for the next attempt
         toast(`Couldn't sync "${item.label}": ${e.message}`);
       }
       store.set("qc.queue", queue().slice(1));
@@ -163,13 +169,31 @@ function toast(msg) {
 // ---------- live updates ----------
 
 let socket;
-let socketToken;
-function connect(token) {
-  if (socketToken === token && socket && socket.readyState <= 1) return;
-  socket?.close();
-  socketToken = token;
+let socketFor = null; // token we're connected or connecting to
+let connectSeq = 0; // bumping this cancels any connection attempt in progress
+
+async function connect(token) {
+  if (socketFor === token) return;
+  disconnect();
+  socketFor = token;
+  const seq = ++connectSeq;
+  const retry = () => {
+    if (seq !== connectSeq) return;
+    socketFor = null;
+    setTimeout(() => view.token === token && connect(token), 3000);
+  };
+  // Trade the token (sent in a header) for a single-use ticket, so it never appears in a URL.
+  let ticket;
+  try {
+    const res = await fetch("/api/ws-ticket", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    if (!res.ok) throw new Error(res.statusText);
+    ({ ticket } = await res.json());
+  } catch {
+    return retry();
+  }
+  if (seq !== connectSeq) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/api/ws?token=${encodeURIComponent(token)}`);
+  const ws = new WebSocket(`${proto}://${location.host}/api/ws?ticket=${encodeURIComponent(ticket)}`);
   socket = ws;
   let ping;
   ws.onopen = () => (ping = setInterval(() => ws.send("ping"), 30000));
@@ -178,8 +202,16 @@ function connect(token) {
   };
   ws.onclose = () => {
     clearInterval(ping);
-    if (socketToken === token && view.token === token) setTimeout(() => connect(token), 3000);
+    retry();
   };
+}
+
+function disconnect() {
+  connectSeq++;
+  socketFor = null;
+  const s = socket;
+  socket = null;
+  s?.close();
 }
 
 // ---------- routing ----------
@@ -198,36 +230,45 @@ function route() {
     refresh();
   } else {
     view.token = null;
-    socketToken = null;
-    socket?.close();
+    disconnect();
     renderHome();
   }
 }
 addEventListener("hashchange", route);
 
+let refreshSeq = 0;
+
+/**
+ * Load what the current tab needs. Results are collected separately and applied in one
+ * step, and only if this is still the newest refresh and the user is still on the same
+ * group and tab, so a slow response can never land in another group's view.
+ */
 async function refresh() {
-  const { token, tab } = view;
+  const { token, tab, q } = view;
   if (!token) return;
+  const seq = ++refreshSeq;
+  const next = {};
+  let error = null;
   try {
-    const group = await read(token, "get_group");
-    if (view.token !== token) return;
-    view.data.group = group;
-    saveGroup(token, { name: group.name, currency: group.currency, ...myBalance(token, group) });
-    if (tab === "expenses") view.data.expenses = await read(token, "list_expenses", { limit: 200, ...(view.q && { q: view.q }) });
+    next.group = await read(token, "get_group");
+    if (tab === "expenses") next.expenses = await read(token, "list_expenses", { limit: 200, ...(q && { q }) });
     if (tab === "balances") {
-      view.data.balances = await read(token, "get_balances");
-      view.data.settle = await read(token, "settle_up");
+      [next.balances, next.settle] = await Promise.all([read(token, "get_balances"), read(token, "settle_up")]);
     }
     if (tab === "settings") {
-      view.data.log = await read(token, "get_log", { limit: 40 });
-      view.data.keys = await read(token, "list_keys").catch(() => ({ items: [] }));
+      [next.log, next.keys] = await Promise.all([
+        read(token, "get_log", { limit: 40 }),
+        read(token, "list_keys").catch(() => ({ items: [] })),
+      ]);
     }
-    view.error = null;
   } catch (e) {
-    view.error = e.message;
-    if (e.status === 401) view.error = "This link is invalid or no longer works.";
+    error = e.status === 401 ? "This link is invalid or no longer works." : e.message;
   }
-  if (view.token === token && view.tab === tab) renderGroup();
+  if (seq !== refreshSeq || view.token !== token || view.tab !== tab) return;
+  view.data = { ...view.data, ...next };
+  view.error = error;
+  if (next.group) saveGroup(token, { name: next.group.name, currency: next.group.currency, ...myBalance(token, next.group) });
+  renderGroup();
 }
 
 function myBalance(token, group) {
@@ -367,7 +408,8 @@ function balancesTab(g) {
             .map(
               (t, i) => `<li class="settle"><span><strong>${esc(t.from.name)}</strong> pays <strong>${esc(t.to.name)}</strong></span>
                 <span class="num">${fmt(t.amount, s.currency)}</span>
-                <button data-action="record-transfer" data-i="${i}">Mark paid</button></li>`,
+                <button data-action="record-transfer" data-from="${t.from.id}" data-to="${t.to.id}" data-amount="${esc(t.amount)}"
+                  data-label="${esc(`${t.from.name} paid ${t.to.name} ${fmt(t.amount, s.currency)}`)}">Mark paid</button></li>`,
             )
             .join("")}</ul>`
         : `<p class="empty">Everyone is settled up 🎉</p>`
@@ -469,7 +511,9 @@ async function openExpense(id) {
       </div>
       ${
         isTransfer
-          ? `<p class="muted">To ${esc(e.split.members[0]?.name)}</p>`
+          ? `<label>To <select name="to">${members
+              .map((m) => `<option value="${m.id}" ${e.split.members[0]?.id === m.id ? "selected" : ""}>${esc(m.name)}</option>`)
+              .join("")}</select></label>`
           : `<div class="seg" role="radiogroup">${["equal", "shares", "exact"]
               .map((m) => `<label><input type="radio" name="mode" value="${m}" ${mode === m ? "checked" : ""} />${{ equal: "Equally", shares: "By shares", exact: "Exact amounts" }[m]}</label>`)
               .join("")}</div>
@@ -548,9 +592,7 @@ async function saveExpense() {
           ? { mode, shares: Object.fromEntries(ids.map((m) => [m, Number(val(m) || 1)])) }
           : { mode, amounts: Object.fromEntries(ids.map((m) => [m, val(m) || "0"])) };
   } else if (sheet.dataset.kind === "transfer") {
-    // A transfer's split is the recipient receiving the full amount.
-    const e = await read(view.token, "get_expense", { id });
-    args.split = { mode: "exact", amounts: { [e.split.members[0].id]: args.amount } };
+    args.to = form.to.value;
   }
   try {
     if (id) await write(view.token, "update_expense", { id, ...args }, args.description ?? "Transfer");
@@ -632,7 +674,7 @@ function showKey(k) {
     <h3>Claude Code</h3>
     <div class="copy"><textarea readonly rows="3">${esc(cmd)}</textarea><button type="button" data-action="copy" data-text="${esc(cmd)}">Copy</button></div>
     <h3>Other MCP clients</h3>
-    <p class="muted small">Server URL <code>${esc(k.mcp_url)}</code> with header <code>Authorization: Bearer &lt;key&gt;</code>. If the client can't send headers, use <code>${esc(k.mcp_url)}/&lt;key&gt;</code> and keep that URL secret.</p>
+    <p class="muted small">Server URL <code>${esc(k.mcp_url)}</code> with header <code>Authorization: Bearer &lt;key&gt;</code>.</p>
     <h3>REST</h3>
     <p class="muted small"><code>GET ${esc(location.origin)}/api</code> describes every operation.</p>
   </form>`;
@@ -665,9 +707,9 @@ document.addEventListener("click", async (ev) => {
         location.hash = `#/g/${token}`;
         return;
       case "record-transfer": {
-        const t = view.data.settle.transfers[Number(btn.dataset.i)];
-        if (!confirm(`Record that ${t.from.name} paid ${t.to.name} ${fmt(t.amount, view.data.settle.currency)}?`)) return;
-        await write(token, "add_transfer", { from: t.from.id, to: t.to.id, amount: t.amount }, "Transfer");
+        const { from, to, amount, label } = btn.dataset;
+        if (!confirm(`Record that ${label}?`)) return;
+        await write(token, "add_transfer", { from, to, amount }, label);
         return refresh();
       }
       case "rename-member": {

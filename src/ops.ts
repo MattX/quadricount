@@ -22,11 +22,13 @@ const idempotencyKey = z
 const dryRun = z
   .boolean()
   .optional()
-  .describe("If true, validate and return the computed result without saving anything.");
+  .describe(
+    "If true, run the write and return {dry_run: true, result} with what it would produce, then discard it.",
+  );
 
 export const split = z
   .discriminatedUnion("mode", [
-    z.object({
+    z.strictObject({
       mode: z.literal("equal"),
       members: z
         .array(memberRef)
@@ -34,13 +36,13 @@ export const split = z
         .optional()
         .describe("Who shares the cost equally. Omit for all active members."),
     }),
-    z.object({
+    z.strictObject({
       mode: z.literal("shares"),
       shares: z
         .record(z.string(), z.number().nonnegative())
         .describe('Member (id or name) -> weight, e.g. {"Alice": 2, "Bob": 1}'),
     }),
-    z.object({
+    z.strictObject({
       mode: z.literal("exact"),
       amounts: z
         .record(z.string(), amount)
@@ -89,12 +91,12 @@ function op<S extends z.ZodObject>(def: OpDef<S>): OpDef<S> {
 export const OPS = {
   get_group: op({
     description: "Group name, currency, members and totals. Start here to learn member ids and names.",
-    input: z.object({}),
+    input: z.strictObject({}),
     write: false,
   }),
   update_group: op({
     description: "Rename the group, or change its currency (only while it has no expenses).",
-    input: z.object({
+    input: z.strictObject({
       name: z.string().min(1).max(100).optional(),
       currency: currency.optional(),
       idempotency_key: idempotencyKey,
@@ -103,13 +105,13 @@ export const OPS = {
   }),
   add_member: op({
     description: "Add a person to the group.",
-    input: z.object({ name: z.string().min(1).max(60), idempotency_key: idempotencyKey }),
+    input: z.strictObject({ name: z.string().min(1).max(60), idempotency_key: idempotencyKey }),
     write: true,
   }),
   update_member: op({
     description:
       "Rename a member, or archive one so they no longer appear in default splits (history is kept).",
-    input: z.object({
+    input: z.strictObject({
       member: memberRef,
       name: z.string().min(1).max(60).optional(),
       archived: z.boolean().optional(),
@@ -120,7 +122,7 @@ export const OPS = {
   list_expenses: op({
     description:
       "Search expenses and transfers, newest first. Filter by text, member involved, date range or kind.",
-    input: z.object({
+    input: z.strictObject({
       q: z.string().optional().describe("Text to match in description, category or notes"),
       member: memberRef.optional().describe("Only items this member paid for or shares in"),
       from: date.optional().describe("On or after this date"),
@@ -133,26 +135,27 @@ export const OPS = {
   }),
   get_expense: op({
     description: "One expense or transfer with its full split.",
-    input: z.object({ id: z.string() }),
+    input: z.strictObject({ id: z.string() }),
     write: false,
   }),
   add_expense: op({
     description:
       "Record an expense: who paid, how much, and how it is shared. Amounts can be in any currency; they are converted to the group currency.",
-    input: z.object({ ...expenseFields, dry_run: dryRun, idempotency_key: idempotencyKey }),
+    input: z.strictObject({ ...expenseFields, dry_run: dryRun, idempotency_key: idempotencyKey }),
     write: true,
   }),
   update_expense: op({
     description:
       "Change any fields of an expense or transfer. Fields you omit stay as they are. Give `split` again if you change the amount of an exact split.",
-    input: z.object({
+    input: z.strictObject({
       id: z.string(),
       description: expenseFields.description.optional(),
       amount: amount.optional(),
       currency: expenseFields.currency,
       fx_rate: expenseFields.fx_rate,
-      paid_by: memberRef.optional(),
-      split: split.optional(),
+      paid_by: memberRef.optional().describe("Who paid; for a transfer, who sent the money"),
+      to: memberRef.optional().describe("Transfers only: who received the money"),
+      split: split.optional().describe("Expenses only. How the cost is shared."),
       date: date.optional(),
       category: z.string().max(50).nullable().optional(),
       notes: z.string().max(1000).nullable().optional(),
@@ -163,12 +166,12 @@ export const OPS = {
   }),
   delete_expense: op({
     description: "Delete an expense or transfer. It can be restored with `undo`.",
-    input: z.object({ id: z.string(), idempotency_key: idempotencyKey }),
+    input: z.strictObject({ id: z.string(), idempotency_key: idempotencyKey }),
     write: true,
   }),
   add_transfer: op({
     description: "Record money one member gave another to pay back (a settlement).",
-    input: z.object({
+    input: z.strictObject({
       from: memberRef.describe("Who sent the money"),
       to: memberRef.describe("Who received it"),
       amount,
@@ -183,17 +186,17 @@ export const OPS = {
   get_balances: op({
     description:
       "Each member's balance in the group currency. Positive: the group owes them; negative: they owe the group.",
-    input: z.object({}),
+    input: z.strictObject({}),
     write: false,
   }),
   settle_up: op({
     description: "The fewest transfers that would bring every balance to zero.",
-    input: z.object({}),
+    input: z.strictObject({}),
     write: false,
   }),
   get_log: op({
     description: "History of every change, newest first, with who made it. Use a `seq` with `undo`.",
-    input: z.object({
+    input: z.strictObject({
       before: z.number().int().optional().describe("Only entries with seq lower than this"),
       verbose: z.boolean().optional().describe("Include before/after snapshots"),
       ...listParams,
@@ -203,24 +206,24 @@ export const OPS = {
   undo: op({
     description:
       "Revert one change from the log (restores the expense, member or group to how it was before). Undo is itself logged, so it can be undone.",
-    input: z.object({ seq: z.number().int(), idempotency_key: idempotencyKey }),
+    input: z.strictObject({ seq: z.number().int(), idempotency_key: idempotencyKey }),
     write: true,
   }),
   list_keys: op({
     description: "List agent API keys for this group.",
-    input: z.object({}),
+    input: z.strictObject({}),
     write: false,
     ownerOnly: true,
   }),
   create_key: op({
     description: "Create an agent API key. The key is shown once.",
-    input: z.object({ label: z.string().min(1).max(60) }),
+    input: z.strictObject({ label: z.string().min(1).max(60) }),
     write: true,
     ownerOnly: true,
   }),
   revoke_key: op({
     description: "Revoke an agent API key.",
-    input: z.object({ id: z.string() }),
+    input: z.strictObject({ id: z.string() }),
     write: true,
     ownerOnly: true,
   }),

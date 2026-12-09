@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # End-to-end check against a running server: `npm run dev` in one shell, `npm run smoke` in another.
-# Usage: scripts/smoke.sh [base-url]   (needs curl, jq, node)
+# Usage: [KEEP_GOING=1] scripts/smoke.sh [base-url]   (needs curl, jq, node)
 set -euo pipefail
 BASE=${1:-http://localhost:8787}
+# KEEP_GOING=1 reports every failure instead of stopping at the first.
 pass=0
+failed=0
 ok()   { pass=$((pass + 1)); echo "  ✓ $1"; }
-fail() { echo "  ✗ $1"; echo "    got: ${2:-}"; exit 1; }
+fail() { failed=$((failed + 1)); echo "  ✗ $1"; echo "    got: ${2:-}"; [ -n "${KEEP_GOING:-}" ] || exit 1; }
 expect() { # expect <description> <jq expression that must be true> <json>
   if echo "$3" | jq -e "$2" >/dev/null 2>&1; then ok "$1"; else fail "$1" "$3"; fi
 }
@@ -113,19 +115,71 @@ expect "tools/call add_expense" '.result.isError != true and (.result.content[0]
 R=$(mcp '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_expense","arguments":{"description":"x"}}}')
 expect "tools/call validation error is a tool error" '.result.isError == true' "$R"
 R=$(curl -s "$BASE/mcp/$KEY" -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_balances","arguments":{}}}')
-expect "key in URL path works" '.result.content[0].text | fromjson | .currency == "EUR"' "$R"
+expect "key in the URL path is refused" '.error | test("not accepted")' "$R"
+
+echo "Concurrency (writes that wait for an exchange rate)"
+# Each scenario uses a fresh group, so its exchange-rate cache is empty and the write must fetch.
+fresh() { curl -s -X POST "$BASE/api/groups" -H "Content-Type: application/json" \
+  --data '{"name":"race","currency":"EUR","members":["Ann","Ben"]}' | jq -r .token; }
+TMP=$(mktemp -d)
+T2=$(fresh)
+for i in 1 2 3; do
+  TOKEN=$T2 api POST /api/expenses '{"description":"Hotel","amount":"90","currency":"USD","paid_by":"Ann"}' \
+    -H "Idempotency-Key: race-1" > "$TMP/idem$i" &
+done
+wait
+R=$(TOKEN=$T2 api GET '/api/expenses')
+expect "concurrent retries with one idempotency key write once" '.total == 1' "$R"
+IDS=$(cat "$TMP"/idem* | jq -r .id | sort -u | wc -l | tr -d ' ')
+[ "$IDS" = 1 ] && ok "concurrent retries all return the same expense" || fail "concurrent retries all return the same expense" "$IDS ids"
+
+T3=$(fresh)
+X=$(TOKEN=$T3 api POST /api/expenses '{"description":"Taxi","amount":"20","paid_by":"Ann"}' | jq -r .id)
+TOKEN=$T3 api PATCH "/api/expenses/$X" '{"currency":"USD","amount":"25"}' > "$TMP/edit" &
+TOKEN=$T3 api DELETE "/api/expenses/$X" > "$TMP/del" &
+wait
+R=$(TOKEN=$T3 api GET "/api/expenses/$X")
+expect "an edit waiting for a rate cannot bring back a deleted expense" '.deleted_at != null' "$R"
+
+T4=$(fresh)
+TOKEN=$T4 api POST /api/expenses '{"description":"Museum","amount":"10","currency":"USD","paid_by":"Ann"}' > "$TMP/exp" &
+TOKEN=$T4 api PATCH /api/group '{"currency":"JPY"}' > "$TMP/cur" &
+wait
+G4=$(TOKEN=$T4 api GET /api/group)
+E4=$(TOKEN=$T4 api GET '/api/expenses' | jq '.items[0]')
+expect "the first expense is converted into the currency the group ended up with" \
+  "($G4.currency == \"JPY\" and $E4.fx_rate > 50) or ($G4.currency == \"EUR\" and $E4.fx_rate < 2)" 'null'
+rm -rf "$TMP"
+
+echo "Transfers and rounding"
+TR=$(api POST /api/transfers '{"from":"Bob","to":"Alice","amount":"10"}')
+TRID=$(echo "$TR" | jq -r .id)
+R=$(api PATCH "/api/expenses/$TRID" '{"paid_by":"Alice"}')
+expect "a transfer cannot be edited to go from someone to themselves" '.error | test("two different members")' "$R"
+R=$(api PATCH "/api/expenses/$TRID" '{"split":{"mode":"equal","members":["Alice","Chloé"]}}')
+expect "a transfer cannot be given a multi-person split" '.error | test("no split")' "$R"
+R=$(api PATCH "/api/expenses/$TRID" '{"to":"Chloé","amount":"12"}')
+expect "a transfer's recipient and amount can be edited" '.split.members == [{"id": .split.members[0].id, "name":"Chloé", "amount":"12.00", "owes":"12.00"}]' "$R"
+R=$(api POST /api/expenses '{"description":"x","amount":"5","paid_by":"Bob","to":"Alice"}')
+expect "unknown fields are rejected, not silently ignored" '.error | test("Unrecognized key.*to")' "$R"
+R=$(api POST /api/expenses '{"description":"Snack","amount":"3.50","currency":"USD","fx_rate":1.15,"paid_by":"Bob","dry_run":true}')
+expect "USD 3.50 at 1.15 converts to exactly EUR 4.03" '.result.amount_in_group_currency == "4.03"' "$R"
 
 echo "Revocation & live updates"
-node -e '
+node --input-type=module -e '
 const [base, token] = process.argv.slice(1);
-const ws = new WebSocket(base.replace(/^http/, "ws") + "/api/ws?token=" + token);
+const old = await fetch(base + "/api/ws?token=" + token);
+if (old.status !== 401) { console.log("token in URL accepted"); process.exit(1); }
+const { ticket } = await (await fetch(base + "/api/ws-ticket", { method: "POST", headers: { Authorization: "Bearer " + token } })).json();
+const ws = new WebSocket(base.replace(/^http/, "ws") + "/api/ws?ticket=" + ticket);
 const t = setTimeout(() => { console.log("timeout"); process.exit(1); }, 5000);
 ws.onopen = () => fetch(base + "/api/members", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eve" }) });
 ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "changed") { clearTimeout(t); ws.close(); process.exit(0); } };
 ws.onerror = () => { console.log("ws error"); process.exit(1); };
-' "$BASE" "$TOKEN" && ok "websocket receives change notifications" || fail "websocket receives change notifications"
+' "$BASE" "$TOKEN" && ok "websocket via single-use ticket receives change notifications" || fail "websocket via single-use ticket"
 api DELETE "/api/keys/$KID" >/dev/null
 R=$(TOKEN=$KEY api GET /api/group)
 expect "revoked key is refused" '.error | test("revoked")' "$R"
 
+if [ "$failed" -gt 0 ]; then echo "$failed failed, $pass passed."; exit 1; fi
 echo "All $pass checks passed."

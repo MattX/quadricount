@@ -117,24 +117,36 @@ app.get("/api/keys", (c) => run(c, "list_keys", {}));
 app.post("/api/keys", async (c) => run(c, "create_key", await body(c)));
 app.delete("/api/keys/:id", (c) => run(c, "revoke_key", { id: c.req.param("id") }));
 
-// Live updates. Browsers can't set headers on WebSockets, so the token is a query param.
-app.get("/api/ws", async (c) => {
-  const token = parseToken(c.req.query("token"));
-  if (!token) return c.text("Missing token", 401);
-  const url = `https://group/ws?secret=${encodeURIComponent(token.secret)}`;
-  return stubFor(c.env, token.gid).fetch(new Request(url, c.req.raw));
+// Live updates. Browsers can't send headers when opening a WebSocket, and URLs end up in
+// logs, so the client first trades its token (in a header) for a single-use, 60-second ticket.
+app.post("/api/ws-ticket", async (c) => {
+  const token = parseToken(bearer(c));
+  if (!token) return c.json({ error: "Send `Authorization: Bearer <token>`" }, 401);
+  const r = (await stubFor(c.env, token.gid).issueTicket(token.secret)) as unknown as Result<{ ticket: string }>;
+  if (!r.ok) return c.json({ error: r.error }, r.status as ContentfulStatusCode);
+  return c.json({ ticket: `${token.gid}.${r.data.ticket}`, expires_in: 60 });
 });
 
-// MCP: token in the Authorization header, or in the path for clients that can't set headers.
-app.all("/mcp/:token?", async (c) => {
-  const token = parseToken(c.req.param("token") ?? bearer(c));
+app.get("/api/ws", async (c) => {
+  const ticket = parseToken(c.req.query("ticket"));
+  if (!ticket) return c.text("Missing ticket; get one from POST /api/ws-ticket", 401);
+  const url = `https://group/ws?ticket=${ticket.secret}`;
+  return stubFor(c.env, ticket.gid).fetch(new Request(url, c.req.raw));
+});
+
+// MCP. The key goes in the Authorization header only: anything in a URL ends up in logs.
+app.all("/mcp", async (c) => {
+  const token = parseToken(bearer(c));
   if (!token) {
-    return c.json({ error: "Send `Authorization: Bearer <agent key>` or use /mcp/<agent key>" }, 401, {
+    return c.json({ error: "Send `Authorization: Bearer <agent key>`" }, 401, {
       "WWW-Authenticate": 'Bearer realm="quadricount"',
     });
   }
   return handleMcp(c.req.raw, stubFor(c.env, token.gid), token.secret, new URL(c.req.url).origin);
 });
+app.all("/mcp/*", (c) =>
+  c.json({ error: "Keys in the URL are not accepted. Use /mcp with `Authorization: Bearer <agent key>`." }, 404),
+);
 
 app.all("/api/*", (c) => c.json({ error: "Not found. GET /api lists every operation." }, 404));
 

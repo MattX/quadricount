@@ -52,34 +52,76 @@ export function formatAmount(minor: number, currency: string): string {
   return `${neg ? "-" : ""}${whole}.${frac}`;
 }
 
-/** Convert minor units of one currency into minor units of another. */
+/**
+ * The exact decimal value a JS number prints as, as an integer and a power-of-ten scale:
+ * 1.15 -> {int: 115n, scale: 2}. Uses the shortest round-tripping representation, which is
+ * the decimal the number was written as (in JSON, in a form, in the ECB feed).
+ */
+export function decimal(x: number): { int: bigint; scale: number } {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(String(x));
+  if (!m || !Number.isFinite(x)) throw new MoneyError(`Invalid number ${x}`);
+  const [, neg, whole, frac = "", exp = "0"] = m;
+  let int = BigInt(whole + frac);
+  let scale = frac.length - Number(exp);
+  if (scale < 0) {
+    int *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  return { int: neg ? -int : int, scale };
+}
+
+/** num / den rounded half away from zero, in exact integer arithmetic. */
+function divRound(num: bigint, den: bigint): bigint {
+  const neg = num < 0n !== den < 0n;
+  const n = num < 0n ? -num : num;
+  const d = den < 0n ? -den : den;
+  const q = (2n * n + d) / (2n * d);
+  return neg ? -q : q;
+}
+
+function toSafeNumber(v: bigint): number {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n)) throw new MoneyError("Amount is too large");
+  return n;
+}
+
+/**
+ * Convert minor units of one currency into minor units of another, exactly:
+ * USD 3.50 at 1.15 is EUR 4.025, which rounds half-up to 4.03 (floats would give 4.02).
+ */
 export function convert(minor: number, from: string, to: string, rate: number): number {
   if (from === to) return minor;
-  const scale = 10 ** (minorUnits(to) - minorUnits(from));
-  return Math.round(minor * rate * scale);
+  const r = decimal(rate);
+  const num = BigInt(minor) * r.int * 10n ** BigInt(minorUnits(to));
+  const den = 10n ** BigInt(r.scale + minorUnits(from));
+  return toSafeNumber(divRound(num, den));
 }
 
 /**
  * Split `total` across `weights` so the parts sum exactly to `total`.
- * Largest-remainder method; ties go to the earliest index (callers pass a stable order).
+ * Largest-remainder method in exact integer arithmetic (weights like 1.5 are scaled to
+ * integers first); ties go to the earliest index, so callers pass a stable order.
  */
 export function allocate(total: number, weights: number[]): number[] {
   if (weights.length === 0) throw new MoneyError("Cannot split between zero members");
   if (weights.some((w) => !(w >= 0) || !Number.isFinite(w))) {
     throw new MoneyError("Split weights must be non-negative numbers");
   }
-  const sum = weights.reduce((a, b) => a + b, 0);
-  if (sum <= 0) throw new MoneyError("Split weights must not all be zero");
+  const decs = weights.map(decimal);
+  const scale = Math.max(...decs.map((d) => d.scale));
+  const w = decs.map((d) => d.int * 10n ** BigInt(scale - d.scale));
+  const sum = w.reduce((a, b) => a + b, 0n);
+  if (sum === 0n) throw new MoneyError("Split weights must not all be zero");
   const sign = total < 0 ? -1 : 1;
-  const abs = Math.abs(total);
-  const raw = weights.map((w) => (abs * w) / sum);
-  const parts = raw.map(Math.floor);
-  let rest = abs - parts.reduce((a, b) => a + b, 0);
-  const order = raw
-    .map((r, i) => ({ i, frac: r - Math.floor(r) }))
-    .sort((a, b) => b.frac - a.frac || a.i - b.i);
+  const abs = BigInt(Math.abs(total));
+  const parts = w.map((wi) => (abs * wi) / sum);
+  const rems = w.map((wi) => (abs * wi) % sum);
+  let rest = Number(abs - parts.reduce((a, b) => a + b, 0n));
+  const order = rems
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => (a.r === b.r ? a.i - b.i : a.r > b.r ? -1 : 1));
   for (let k = 0; rest > 0; k++, rest--) parts[order[k % order.length].i]++;
-  return parts.map((p) => p * sign);
+  return parts.map((p) => toSafeNumber(p) * sign);
 }
 
 export interface Transfer {

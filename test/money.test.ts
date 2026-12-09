@@ -26,6 +26,22 @@ test("convert scales between currencies with different decimals", () => {
   assert.equal(convert(1234, "EUR", "EUR", 2), 1234);
 });
 
+test("convert uses exact decimal arithmetic and rounds half up", () => {
+  // 3.50 * 1.15 = 4.025 exactly; in binary floating point it lands just below the half.
+  assert.ok(3.5 * 1.15 * 100 < 402.5);
+  assert.equal(convert(350, "USD", "EUR", 1.15), 403);
+  assert.equal(convert(1, "USD", "EUR", 0.5), 1); // 0.005 -> 0.01
+  assert.equal(convert(5000, "JPY", "EUR", 0.0057356), 2868);
+  assert.equal(convert(100, "EUR", "USD", 1e-7), 0);
+});
+
+test("allocate is exact with fractional weights", () => {
+  assert.deepEqual(allocate(100, [0.1, 0.2]), [33, 67]);
+  assert.deepEqual(allocate(1000, [1.5, 1.5, 1]), [375, 375, 250]);
+  // Weights count at their printed decimal value: 0.1 + 0.2 prints as 0.30000000000000004.
+  assert.deepEqual(allocate(2, [0.1 + 0.2, 0.3, 0.3]), [1, 1, 0]);
+});
+
 test("allocate sums exactly and is deterministic", () => {
   assert.deepEqual(allocate(1000, [1, 1, 1]), [334, 333, 333]);
   assert.deepEqual(allocate(100, [2, 1]), [67, 33]);
