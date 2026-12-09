@@ -21,12 +21,6 @@ const idempotencyKey = z
   .max(200)
   .optional()
   .describe("Optional. Retrying with the same key returns the first result instead of writing twice.");
-const dryRun = z
-  .boolean()
-  .optional()
-  .describe(
-    "If true, run the write and return {dry_run: true, result} with what it would produce, then discard it.",
-  );
 
 export const split = z
   .discriminatedUnion("mode", [
@@ -145,7 +139,7 @@ export const OPS = {
   add_expense: op({
     description:
       "Record an expense: who paid, how much, and how it is shared. Amounts can be in any currency; they are converted to the group currency.",
-    input: z.strictObject({ ...expenseFields, dry_run: dryRun, idempotency_key: idempotencyKey }),
+    input: z.strictObject({ ...expenseFields, idempotency_key: idempotencyKey }),
     write: true,
   }),
   update_expense: op({
@@ -170,7 +164,6 @@ export const OPS = {
       date: date.optional(),
       category: z.string().max(50).nullable().optional(),
       notes: z.string().max(1000).nullable().optional(),
-      dry_run: dryRun,
       idempotency_key: idempotencyKey,
     }),
     write: true,
@@ -242,7 +235,10 @@ export const OPS = {
 } as const;
 
 export type OpName = keyof typeof OPS;
+/** An op's arguments after validation, defaults applied: what a handler gets. */
 export type OpArgs<N extends OpName> = z.infer<(typeof OPS)[N]["input"]>;
+/** An op's arguments as a caller sends them. */
+export type OpInput<N extends OpName> = z.input<(typeof OPS)[N]["input"]>;
 
 export function isOp(name: string): name is OpName {
   return Object.hasOwn(OPS, name);

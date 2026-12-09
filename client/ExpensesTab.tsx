@@ -4,10 +4,10 @@ import { read } from "./api.ts";
 import { ExpenseSheet } from "./ExpenseSheet.tsx";
 import { TabError } from "./Group.tsx";
 import { saveGroup, useGroupEntry } from "./groups.ts";
-import { usePending } from "./outbox.ts";
+import { useUnseen } from "./outbox.ts";
 import { useRead } from "./queries.ts";
 import { toast } from "./toast.tsx";
-import type { Expense, ExpenseList, Group } from "./types.ts";
+import type { Expense, Group } from "../src/api-types.ts";
 import { errorMessage, fmt } from "./util.ts";
 
 interface Props {
@@ -19,10 +19,11 @@ interface Props {
 
 export function ExpensesTab({ token, g, q, setQ }: Props) {
   const meId = useGroupEntry(token)?.meId;
-  const list = useRead<ExpenseList>(token, "list_expenses", { limit: 200, ...(q && { q }) }, {
+  const list = useRead(token, "list_expenses", { limit: 200, ...(q && { q }) }, {
     placeholderData: keepPreviousData, // keep showing results while a new search loads
   });
-  const queued = usePending().filter((p) => p.token === token && p.op === "add_expense");
+  // New expenses the list doesn't include yet: still queued, or sent but not yet refetched.
+  const queued = useUnseen(token, list.version, "add_expense");
   // null: closed; "new": a new expense; otherwise the expense being edited.
   const [sheet, setSheet] = useState<Expense | "new" | null>(null);
   const opening = useRef(0);
@@ -30,8 +31,8 @@ export function ExpensesTab({ token, g, q, setQ }: Props) {
   const open = async (id: string) => {
     const seq = ++opening.current; // only the last row tapped opens
     try {
-      const e = await read<Expense>(token, "get_expense", { id });
-      if (seq === opening.current) setSheet(e);
+      const { data } = await read(token, "get_expense", { id });
+      if (seq === opening.current) setSheet(data);
     } catch (err) {
       toast(errorMessage(err));
     }

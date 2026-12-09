@@ -1,6 +1,6 @@
 import { Sheet } from "./Sheet.tsx";
 import { toast } from "./toast.tsx";
-import type { NewKey } from "./types.ts";
+import type { NewKey } from "../src/api-types.ts";
 
 function Copy({ text, multiline }: { text: string; multiline?: boolean }) {
   const copy = () =>

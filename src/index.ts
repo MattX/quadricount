@@ -18,6 +18,7 @@ const corsMw = cors({
   origin: "*",
   allowHeaders: ["Authorization", "Content-Type", "Idempotency-Key", "X-Actor", "Mcp-Session-Id", "Mcp-Protocol-Version"],
   allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+  exposeHeaders: ["X-Group-Version"],
 });
 app.use("/api/*", corsMw);
 app.use("/mcp", corsMw);
@@ -38,6 +39,8 @@ async function run(c: C, op: OpName, args: unknown): Promise<Response> {
     actor: decodeActor(c.req.header("X-Actor")),
     origin: new URL(c.req.url).origin,
   })) as unknown as Result;
+  // The group version this response reflects; see GroupDO.call.
+  if (r.ok && r.version !== undefined) c.header("X-Group-Version", String(r.version));
   return r.ok
     ? c.json(r.data as object)
     : c.json({ error: r.error, details: r.details }, r.status as ContentfulStatusCode);

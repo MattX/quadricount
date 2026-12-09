@@ -1,6 +1,10 @@
-// All API calls go through POST /api/rpc/<op>, the same operations agents use.
+// All API calls go through POST /api/rpc/<op>, the same operations agents use. Calls are
+// typed by the server's own definitions: arguments by src/ops.ts, results by src/api-types.ts.
+import type { OpResult } from "../src/api-types.ts";
+import type { OpInput, OpName } from "../src/ops.ts";
 import { groupEntry } from "./groups.ts";
 import { store } from "./util.ts";
+import { sawVersion } from "./versions.ts";
 
 export class ApiError extends Error {
   status: number;
@@ -12,7 +16,21 @@ export class ApiError extends Error {
 
 export const groupOf = (token: string) => token.replace(/^qck_/, "").split(".")[0];
 
-export async function rpc<T = unknown>(token: string, op: string, args: object = {}, idem?: string): Promise<T> {
+/** A result with the group version it reflects (see versions.ts). */
+export interface Versioned<T> {
+  data: T;
+  version: number;
+  /** Read from this device's saved copy, while offline. */
+  cached?: true;
+}
+
+/** Run an operation. Every response's version is noted, which refreshes views older than it. */
+export async function send<N extends OpName>(
+  token: string,
+  op: N,
+  args: OpInput<N>,
+  idem?: string,
+): Promise<Versioned<OpResult<N>>> {
   const headers: Record<string, string> = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
   const me = groupEntry(token)?.meName;
   if (me) headers["X-Actor"] = encodeURIComponent(me);
@@ -25,20 +43,25 @@ export async function rpc<T = unknown>(token: string, op: string, args: object =
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, data.error || res.statusText);
-  return data;
+  const version = Number(res.headers.get("X-Group-Version"));
+  sawVersion(groupOf(token), version);
+  return { data, version };
 }
 
+export const rpc = async <N extends OpName>(token: string, op: N, args: OpInput<N>) =>
+  (await send(token, op, args)).data;
+
 /** Read: fresh from the network, falling back to the last copy when offline. */
-export async function read<T>(token: string, op: string, args: object = {}): Promise<T> {
-  const key = `qc.cache.${groupOf(token)}.${op}.${JSON.stringify(args)}`;
+export async function read<N extends OpName>(token: string, op: N, args: OpInput<N>): Promise<Versioned<OpResult<N>>> {
+  const key = `qc.read.${groupOf(token)}.${op}.${JSON.stringify(args)}`;
   try {
-    const data = await rpc<T>(token, op, args);
-    store.set(key, data);
-    return data;
+    const r = await send(token, op, args);
+    store.set(key, r);
+    return r;
   } catch (e) {
     if (e instanceof ApiError) throw e;
-    const cached = store.get<T | null>(key, null);
-    if (cached) return cached;
+    const cached = store.get<Versioned<OpResult<N>> | null>(key, null);
+    if (cached) return { ...cached, cached: true };
     throw new Error("You're offline and this hasn't been loaded before");
   }
 }

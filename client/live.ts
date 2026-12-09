@@ -1,6 +1,9 @@
-// Live updates: while a group is open, a WebSocket tells us when anything in it changes.
+// Live updates: while a group is open, a WebSocket tells us the group's version when it
+// connects and after every change. A version newer than what views show refreshes them
+// (versions.ts), so a change made before the socket connected is caught too.
 import { useEffect } from "react";
-import { invalidateGroup } from "./queries.ts";
+import { groupOf } from "./api.ts";
+import { sawVersion } from "./versions.ts";
 
 export function useLiveUpdates(token: string) {
   useEffect(() => {
@@ -29,12 +32,11 @@ export function useLiveUpdates(token: string) {
       socket = ws;
       ws.onopen = () => {
         ping = setInterval(() => ws.send("ping"), 30_000);
-        // Anything that changed before we connected (since the last read, or while we were
-        // disconnected) wasn't announced, including on the first connection.
-        invalidateGroup(token);
       };
       ws.onmessage = (e) => {
-        if (e.data !== "pong") invalidateGroup(token);
+        if (e.data === "pong") return;
+        const m = JSON.parse(e.data);
+        if (m.type === "version") sawVersion(groupOf(token), m.version);
       };
       ws.onclose = () => {
         clearInterval(ping);

@@ -1,12 +1,17 @@
-// Shapes of the API responses the app reads (see src/group.ts for the source of truth).
+// What each operation returns: the handlers in src/group.ts are typed against these, and the
+// PWA reads them. Types only, so the client imports them without any server code.
+import type { OpName } from "./ops.ts";
 
 export interface Ref {
   id: string;
   name: string;
 }
 
-export interface Member extends Ref {
+export interface MemberInfo extends Ref {
   archived: boolean;
+}
+
+export interface Member extends MemberInfo {
   balance: string;
 }
 
@@ -34,6 +39,7 @@ export interface Expense {
   description: string;
   amount: string;
   currency: string;
+  /** Present when `currency` isn't the group currency. */
   fx_rate?: number;
   fx_source?: string;
   amount_in_group_currency?: string;
@@ -56,12 +62,13 @@ export interface ExpenseList {
 
 export interface Balances {
   currency: string;
-  members: (Ref & { balance: string })[];
+  members: (Ref & { balance: string; paid_for_expenses: string; share_of_expenses: string })[];
 }
 
 export interface SettleUp {
   currency: string;
   transfers: { from: Ref; to: Ref; amount: string }[];
+  hint: string;
 }
 
 export interface LogEntry {
@@ -69,7 +76,12 @@ export interface LogEntry {
   at: string;
   actor: string;
   op: string;
+  entity: string;
+  entity_id: string | null;
   summary: string;
+  /** With `verbose` only. */
+  before?: unknown;
+  after?: unknown;
 }
 
 export interface AgentKey {
@@ -85,4 +97,28 @@ export interface NewKey {
   label: string;
   key: string;
   mcp_url: string;
+  note: string;
 }
+
+/** Every operation's result. */
+export interface OpResults {
+  get_group: Group;
+  update_group: Group;
+  add_member: MemberInfo;
+  update_member: MemberInfo;
+  list_expenses: ExpenseList;
+  get_expense: Expense;
+  add_expense: Expense;
+  update_expense: Expense;
+  delete_expense: { id: string; deleted: true; undo_seq?: number };
+  add_transfer: Expense;
+  get_balances: Balances;
+  settle_up: SettleUp;
+  get_log: { items: LogEntry[] };
+  undo: { undone: number; seq: number; warning?: string };
+  list_keys: { items: AgentKey[] };
+  create_key: NewKey;
+  revoke_key: { id: string; revoked: true };
+}
+
+export type OpResult<N extends OpName> = OpResults[N];

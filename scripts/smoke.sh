@@ -48,10 +48,6 @@ R=$(api POST /api/expenses '{"description":"Too precise","amount":"1.234","paid_
 expect "too many decimals rejected" '.error | test("too many decimals")' "$R"
 
 echo "Agent-safety features"
-R=$(api POST /api/expenses '{"description":"Preview","amount":"9","paid_by":"Bob","dry_run":true}')
-expect "dry_run returns a preview" '.dry_run == true' "$R"
-R=$(api GET '/api/expenses?q=Preview')
-expect "dry_run saved nothing" '.total == 0' "$R"
 A=$(api POST /api/expenses '{"description":"Groceries","amount":"60","paid_by":"Bob"}' -H "Idempotency-Key: abc-1")
 B=$(api POST /api/expenses '{"description":"Groceries","amount":"60","paid_by":"Bob"}' -H "Idempotency-Key: abc-1")
 expect "idempotent retry returns the same expense" ".id == $(echo "$A" | jq .id)" "$B"
@@ -170,8 +166,9 @@ R=$(api PATCH "/api/expenses/$TRID" '{"to":"Chloé","amount":"12"}')
 expect "a transfer's recipient and amount can be edited" '.split.members == [{"id": .split.members[0].id, "name":"Chloé", "amount":"12.00", "owes":"12.00"}]' "$R"
 R=$(api POST /api/expenses '{"description":"x","amount":"5","paid_by":"Bob","to":"Alice"}')
 expect "unknown fields are rejected, not silently ignored" '.error | test("Unrecognized key.*to")' "$R"
-R=$(api POST /api/expenses '{"description":"Snack","amount":"3.50","currency":"USD","fx_rate":1.15,"paid_by":"Bob","dry_run":true}')
-expect "USD 3.50 at 1.15 converts to exactly EUR 4.03" '.result.amount_in_group_currency == "4.03"' "$R"
+R=$(api POST /api/expenses '{"description":"Snack","amount":"3.50","currency":"USD","fx_rate":1.15,"paid_by":"Bob"}')
+expect "USD 3.50 at 1.15 converts to exactly EUR 4.03" '.amount_in_group_currency == "4.03"' "$R"
+api DELETE "/api/expenses/$(echo "$R" | jq -r .id)" >/dev/null
 R=$(api POST /api/expenses '{"description":"Museum","amount":"12","currency":"USD","fx_rate":1.25,"paid_by":"Bob","date":"2026-03-02"}')
 MUS=$(echo "$R" | jq -r .id)
 R=$(api PATCH "/api/expenses/$MUS" '{"date":"2026-03-09"}')
@@ -187,8 +184,16 @@ if (old.status !== 401) { console.log("token in URL accepted"); process.exit(1);
 const { ticket } = await (await fetch(base + "/api/ws-ticket", { method: "POST", headers: { Authorization: "Bearer " + token } })).json();
 const ws = new WebSocket(base.replace(/^http/, "ws") + "/api/ws?ticket=" + ticket);
 const t = setTimeout(() => { console.log("timeout"); process.exit(1); }, 5000);
-ws.onopen = () => fetch(base + "/api/members", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eve" }) });
-ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "changed") { clearTimeout(t); ws.close(); process.exit(0); } };
+// The first message is the version on connect; a change then announces a later one.
+let first;
+ws.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  if (m.type !== "version") return;
+  if (first === undefined) {
+    first = m.version;
+    fetch(base + "/api/members", { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eve" }) });
+  } else if (m.version > first) { clearTimeout(t); ws.close(); process.exit(0); }
+};
 ws.onerror = () => { console.log("ws error"); process.exit(1); };
 ' "$BASE" "$TOKEN" && ok "websocket via single-use ticket receives change notifications" || fail "websocket via single-use ticket"
 api DELETE "/api/keys/$KID" >/dev/null

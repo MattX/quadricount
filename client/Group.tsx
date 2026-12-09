@@ -6,7 +6,6 @@ import { saveGroup, useGroupEntry } from "./groups.ts";
 import { useLiveUpdates } from "./live.ts";
 import { useRead } from "./queries.ts";
 import { SettingsTab } from "./SettingsTab.tsx";
-import type { Group as GroupT } from "./types.ts";
 import { fmt } from "./util.ts";
 
 export type Tab = "expenses" | "balances" | "settings";
@@ -21,7 +20,7 @@ export function Group({ token, tab }: { token: string; tab: Tab }) {
   useLiveUpdates(token);
   const entry = useGroupEntry(token);
   const meId = entry?.meId;
-  const { data: g, error } = useRead<GroupT>(token, "get_group");
+  const { data: g, error } = useRead(token, "get_group", {});
   // Search stays put while switching tabs within this group.
   const [q, setQ] = useState("");
 
@@ -72,7 +71,7 @@ export function Group({ token, tab }: { token: string; tab: Tab }) {
 
 /** A tab's own load error, unless the group itself failed to load (already shown). */
 export function TabError({ error, token }: { error: unknown; token: string }) {
-  const { error: groupError } = useRead<GroupT>(token, "get_group");
+  const { error: groupError } = useRead(token, "get_group", {});
   if (!error || groupError) return null;
   return <p className="error">{readError(error)}</p>;
 }

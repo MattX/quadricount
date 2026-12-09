@@ -6,20 +6,23 @@
 // under an auto-increment key, indexed by group: adding and acknowledging are single atomic
 // operations (no read-modify-write of a shared list), and key order is the order made.
 //
-// This is plain code, not React state: components subscribe to the queued writes with
-// usePending(), and a group's queries are refetched after its writes go through.
+// This is plain code, not React state: components subscribe with usePending() (what is
+// queued) and useUnseen() (what a view's data doesn't include yet). A write that goes through
+// is given a group version, which refreshes the group's views (see versions.ts).
 import { useSyncExternalStore } from "react";
-import { ApiError, groupOf, retryable, rpc } from "./api.ts";
-import { invalidateGroup } from "./queries.ts";
+import type { OpResult } from "../src/api-types.ts";
+import type { OpInput, OpName } from "../src/ops.ts";
+import { ApiError, groupOf, retryable, send } from "./api.ts";
 import { toast } from "./toast.tsx";
 import { uuid } from "./util.ts";
+import { sawVersion } from "./versions.ts";
 
 export interface OutboxItem {
   seq: number;
   group: string;
   token: string;
-  op: string;
-  args: object;
+  op: OpName;
+  args: OpInput<OpName>;
   label: string;
   idem: string;
   at: number;
@@ -62,21 +65,61 @@ const outbox = {
   remove: (seq: number) => outboxTx("readwrite", (s) => s.delete(seq)),
 };
 
-// ---------- what's waiting, for rendering; kept current across tabs ----------
+// ---------- what views don't show yet; kept current across tabs ----------
+//
+// A view's data doesn't include a write while it is queued, nor after it goes through until
+// the data reaches the version the server gave it. Dropping a write from this list as soon as
+// the server acknowledged it would leave a moment where neither the list nor the data shows
+// it, and an action built on that data (Mark paid) could repeat it.
 
-let pending: OutboxItem[] = [];
+/** A write that went through, with the group version that includes it. */
+interface Sent extends OutboxItem {
+  version: number;
+}
+
+let state: { queued: OutboxItem[]; sent: Sent[] } = { queued: [], sent: [] };
 const listeners = new Set<() => void>();
-const channel = new BroadcastChannel("qc-outbox");
+const set = (next: Partial<typeof state>) => {
+  state = { ...state, ...next };
+  listeners.forEach((l) => l());
+};
 
 export async function syncOutbox() {
-  pending = await outbox.all();
-  listeners.forEach((l) => l());
+  set({ queued: await outbox.all() });
 }
-channel.onmessage = syncOutbox;
-const outboxChanged = () => (channel.postMessage(0), syncOutbox());
+
+function noteSent(item: Sent) {
+  // Views catch up within moments; the cap only bounds memory.
+  set({ sent: [...state.sent.filter((s) => s.seq !== item.seq), item].slice(-100) });
+}
+
+// Other tabs hear about sent writes (with their version) and queue changes.
+const channel = new BroadcastChannel("qc-outbox");
+channel.onmessage = (e: MessageEvent<Sent | null>) => {
+  if (e.data) {
+    noteSent(e.data);
+    sawVersion(e.data.group, e.data.version);
+  }
+  syncOutbox();
+};
+const outboxChanged = () => (channel.postMessage(null), syncOutbox());
 
 const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
-export const usePending = () => useSyncExternalStore(subscribe, () => pending);
+
+/** Every write waiting to be sent, all groups. */
+export const usePending = () => useSyncExternalStore(subscribe, () => state.queued);
+
+/**
+ * The writes to the token's group that data at `version` doesn't include: still queued, or
+ * sent and given a later version. `op` narrows them to one operation.
+ */
+export function useUnseen(token: string, version: number | undefined, op?: OpName): OutboxItem[] {
+  const { queued, sent } = useSyncExternalStore(subscribe, () => state);
+  const group = groupOf(token);
+  const stillQueued = new Set(queued.map((q) => q.seq));
+  const unseen = sent.filter((s) => !stillQueued.has(s.seq) && !(version !== undefined && version >= s.version));
+  return [...unseen, ...queued].filter((p) => p.group === group && (!op || p.op === op));
+}
 
 // ---------- sending ----------
 
@@ -85,14 +128,19 @@ export const usePending = () => useSyncExternalStore(subscribe, () => pending);
  * group. Returns the result if it went through now, null if it is waiting (offline, server
  * down) or another tab sent it; throws if the server rejected it.
  */
-export async function write<T = unknown>(token: string, op: string, args: object, label: string): Promise<T | null> {
+export async function write<N extends OpName>(
+  token: string,
+  op: N,
+  args: OpInput<N>,
+  label: string,
+): Promise<OpResult<N> | null> {
   const group = groupOf(token);
   const seq = await outbox.add({ group, token, op, args, label, idem: uuid(), at: Date.now() });
   outboxChanged();
   const { done, stalled } = await drain(group, seq, true);
   const own = done.get(seq);
   if (own && "error" in own) throw own.error;
-  if (own) return own.result as T;
+  if (own) return own.result as OpResult<N>;
   if (stalled) {
     toast(stalled instanceof ApiError ? "Server unavailable: saved, will retry" : "Offline: saved, will sync when you're back online");
   }
@@ -119,25 +167,25 @@ function drain(group: string, own: number | null, wait: boolean): Promise<DrainR
 
 async function replay(group: string, own: number | null): Promise<DrainResult> {
   const done: Done = new Map();
-  let token: string | undefined;
-  try {
-    for (let item; (item = await outbox.first(group)); ) {
-      token = item.token;
-      try {
-        done.set(item.seq, { result: await rpc(item.token, item.op, item.args, item.idem) });
-      } catch (e) {
-        if (retryable(e)) return { done, stalled: e }; // kept, with its idempotency key
-        done.set(item.seq, { error: e });
-        if (item.seq !== own) toast(`Couldn't sync "${item.label}": ${e instanceof Error ? e.message : e}`);
+  for (let item; (item = await outbox.first(group)); ) {
+    try {
+      const r = await send(item.token, item.op, item.args, item.idem);
+      done.set(item.seq, { result: r.data });
+      // Noted before it leaves the queue, so views never lose sight of it.
+      if (Number.isFinite(r.version)) {
+        const sent = { ...item, version: r.version };
+        noteSent(sent);
+        channel.postMessage(sent);
       }
-      await outbox.remove(item.seq);
-      outboxChanged();
+    } catch (e) {
+      if (retryable(e)) return { done, stalled: e }; // kept, with its idempotency key
+      done.set(item.seq, { error: e });
+      if (item.seq !== own) toast(`Couldn't sync "${item.label}": ${e instanceof Error ? e.message : e}`);
     }
-    return { done };
-  } finally {
-    // Show what the server has now, including what other writes changed.
-    if (done.size && token) invalidateGroup(token);
+    await outbox.remove(item.seq);
+    outboxChanged();
   }
+  return { done };
 }
 
 /** Retry every group with waiting writes, each independently. */

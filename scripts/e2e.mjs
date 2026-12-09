@@ -16,7 +16,7 @@ const ctx = await browser.newContext({ locale: "en-US" });
 const page = await ctx.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
-page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+page.on("console", (m) => m.type() === "error" && errors.push(`${m.text()} (${m.location().url})`));
 page.on("dialog", (d) => (d.type() === "prompt" ? d.accept("Chloe B") : d.accept()));
 const sent = [];
 page.on("request", (r) => r.url().includes("/api/rpc/") && r.method() === "POST" && sent.push({ op: r.url().split("/").pop(), body: r.postDataJSON() }));
@@ -178,6 +178,83 @@ await step("offline: a queued Mark paid can't be tapped again, and syncs once", 
   await page.click(".tabs a:has-text('Expenses')");
 });
 
+await step("a payment that synced can't be marked paid again before suggestions refresh, with no live updates", async () => {
+  await api("add_expense", { description: "Tickets", amount: "30", paid_by: "Alice" });
+  // No live connection: only the versions on responses can tell the page what changed.
+  await page.route("**/api/ws-ticket", (r) => r.fulfill({ status: 503, body: "{}" }));
+  await page.reload();
+  await page.click(".tabs a:has-text('Balances')");
+  const first = page.locator(".settle").first();
+  await first.waitFor();
+  const pair = await first.locator("span").first().textContent();
+  const amount = await first.locator(".num").textContent();
+  const suggestion = page.locator(".settle", { hasText: pair }).filter({ hasText: amount });
+  const before = (await api("list_expenses", { kind: "transfer" })).total;
+
+  // Offline: the payment, then a rename behind it, both queued.
+  await ctx.setOffline(true);
+  await first.getByRole("button", { name: "Mark paid" }).click();
+  await page.locator(".settle.pending", { hasText: pair }).waitFor();
+  await page.click(".tabs a:has-text('Group')");
+  const rename = page.locator("form.inline input[name=name][maxlength='100']");
+  await rename.fill("Ski trip 2028");
+  await rename.press("Enter");
+  await page.click(".tabs a:has-text('Balances')");
+
+  // Back online, the payment goes through and the rename is held while sending.
+  let release;
+  const held = new Promise((r) => (release = r));
+  await page.route("**/api/rpc/update_group", async (r) => (await held, r.continue()));
+  await ctx.setOffline(false);
+  for (let i = 0; (await api("list_expenses", { kind: "transfer" })).total === before; i++) {
+    assert.ok(i < 100, "the payment never synced");
+    await page.waitForTimeout(100);
+  }
+  // From then on, the old suggestion is never actionable, and fresh ones replace it while
+  // the rename is still sending.
+  for (const b of await suggestion.getByRole("button", { name: "Mark paid" }).all()) {
+    assert.ok(await b.isDisabled(), "a synced payment can be marked paid again");
+  }
+  await suggestion.waitFor({ state: "detached" });
+  release();
+  await page.locator("#banner").waitFor({ state: "detached" });
+  assert.equal((await api("list_expenses", { kind: "transfer" })).total, before + 1);
+  await page.unroute("**/api/rpc/update_group");
+  await page.unroute("**/api/ws-ticket");
+});
+
+await step("a change made before the live connection opens shows up, even if the first load was in flight", async () => {
+  await page.click(".tabs a:has-text('Expenses')");
+  let releaseList, releaseTicket;
+  const listHeld = new Promise((r) => (releaseList = r));
+  const ticketHeld = new Promise((r) => (releaseTicket = r));
+  let firstList = true;
+  let listRead;
+  const listWasRead = new Promise((r) => (listRead = r));
+  // The first list request reads the group now, and its answer is held back.
+  await page.route("**/api/rpc/list_expenses", async (r) => {
+    if (!firstList) return r.continue();
+    firstList = false;
+    const response = await r.fetch();
+    listRead();
+    await listHeld;
+    await r.fulfill({ response });
+  });
+  await page.route("**/api/ws-ticket", async (r) => (await ticketHeld, r.continue()));
+  await page.reload();
+  await listWasRead;
+  // Someone adds an expense before the live connection opens...
+  await api("add_expense", { description: "Late pizza", amount: "18", paid_by: "Bob" });
+  const socket = page.waitForEvent("websocket");
+  releaseTicket();
+  await (await socket).waitForEvent("framereceived");
+  // ...and only then does the first answer, from before the expense, arrive.
+  releaseList();
+  await page.locator(".row .title", { hasText: "Late pizza" }).waitFor({ timeout: 10000 });
+  await page.unroute("**/api/rpc/list_expenses");
+  await page.unroute("**/api/ws-ticket");
+});
+
 await step("delete from the sheet", async () => {
   await page.locator(".row", { hasText: "Croissants" }).click();
   await sheet().getByRole("button", { name: "Delete" }).click();
@@ -193,7 +270,12 @@ await step("home lists the group with my balance; reopening restores the view", 
   await page.locator(".row .title", { hasText: "Fuel" }).waitFor();
 });
 
-// The offline step makes the browser log its failed requests; anything else is a bug.
-assert.deepEqual(errors.filter((e) => !e.includes("ERR_INTERNET_DISCONNECTED")), [], "console errors");
+// The offline steps make the browser log their failed requests, and the steps without live
+// updates their refused tickets; anything else is a bug.
+assert.deepEqual(
+  errors.filter((e) => !e.includes("ERR_INTERNET_DISCONNECTED") && !e.includes("/api/ws-ticket")),
+  [],
+  "console errors",
+);
 console.log(`All ${n} UI checks passed.`);
 await browser.close();

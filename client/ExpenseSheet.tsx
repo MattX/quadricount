@@ -5,7 +5,8 @@ import { useAction } from "./hooks.ts";
 import { write } from "./outbox.ts";
 import { Sheet } from "./Sheet.tsx";
 import { toast } from "./toast.tsx";
-import type { Expense, Group, SplitMode } from "./types.ts";
+import type { Expense, Group, SplitMode } from "../src/api-types.ts";
+import type { OpInput } from "../src/ops.ts";
 import { ago, errorMessage } from "./util.ts";
 
 interface Props {
@@ -48,10 +49,12 @@ export function ExpenseSheet({ token, g, expense: e, onClose }: Props) {
       if ("error" in r) return toast(r.error);
       if (e && opened) {
         const changes = edited(r.args, opened);
-        const label = (opened.description as string | undefined) ?? "Transfer";
+        const label = opened.description ?? "Transfer";
         if (Object.keys(changes).length) await write(token, "update_expense", { id: e.id, ...changes }, label);
       } else {
-        await write(token, "add_expense", r.args, r.args.description as string);
+        // A new expense's form requires what add_expense does, and draftArgs sends no nulls for it.
+        const args = r.args as OpInput<"add_expense">;
+        await write(token, "add_expense", args, args.description);
       }
       onClose();
     });

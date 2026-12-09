@@ -10,7 +10,6 @@ const INSTRUCTIONS = `Quadricount: a shared-expenses ledger (like Tricount) for 
 - Refer to members by name or id. Money is a decimal string in major units ("12.50").
 - Balances: positive means the group owes that member; negative means they owe.
 - For writes, pass an idempotency_key you generate, so a retry never records twice.
-- Use dry_run on add_expense/update_expense to preview a split before saving.
 - Every change is logged with your key's label. Fix a mistake with get_log + undo.`;
 
 interface RpcRequest {

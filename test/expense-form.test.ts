@@ -11,7 +11,7 @@ import {
   type Args,
   type Draft,
 } from "../client/expenseForm.ts";
-import type { Expense, Group } from "../client/types.ts";
+import type { Expense, Group } from "../src/api-types.ts";
 import { fmt } from "../client/util.ts";
 
 const g: Group = {

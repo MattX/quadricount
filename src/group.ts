@@ -2,20 +2,29 @@
 // to a group are serialized and consistent. Every operation goes through `call`.
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
+import type { OpResults } from "./api-types.ts";
+import { ApiError } from "./errors.ts";
+import { FxRates, NeedRate } from "./fx.ts";
 import {
-  MoneyError,
-  allocate,
-  convert,
-  formatAmount,
-  minorUnits,
-  parseAmount,
-  settle,
-} from "./money.ts";
-import { OPS, isOp, type OpArgs, type OpName, type SplitInput } from "./ops.ts";
+  assertValid,
+  buildExpense,
+  describeExpense,
+  expenseOut,
+  resolveMember,
+  type ExpenseRow,
+  type ExpenseSnap,
+  type MemberRow,
+  type SplitRow,
+  type WriteContext,
+} from "./model.ts";
+import { MoneyError, formatAmount, minorUnits, settle } from "./money.ts";
+import { OPS, isOp, type OpArgs, type OpName } from "./ops.ts";
+import { now } from "./time.ts";
 import { hashSecret, newId, newSecret } from "./tokens.ts";
 
 export type Result<T = unknown> =
-  | { ok: true; data: T }
+  /** `version`: the group's version (its latest log seq) that `data` reflects. */
+  | { ok: true; data: T; version?: number }
   | { ok: false; status: number; error: string; details?: unknown };
 
 export interface CallOptions {
@@ -31,73 +40,6 @@ export const createGroupInput = z.object({
   currency: z.string().regex(/^[A-Z]{3}$/),
   members: z.array(z.string().min(1).max(60)).max(100).default([]),
 });
-
-/** Thrown inside a write when an exchange rate isn't cached: `transact` fetches it and retries. */
-class NeedRate extends Error {
-  constructor(
-    public from: string,
-    public to: string,
-    public date: string,
-  ) {
-    super(`Exchange rate ${from}->${to} on ${date} not loaded`);
-  }
-}
-
-/** Thrown to roll back a dry run; carries what the write would have returned. */
-class Rollback extends Error {
-  constructor(public value: unknown) {
-    super("rollback");
-  }
-}
-
-class ApiError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public details?: unknown,
-  ) {
-    super(message);
-  }
-}
-
-type MemberRow = {
-  id: string;
-  name: string;
-  archived: number;
-  position: number;
-  created_at: string;
-}
-
-type ExpenseRow = {
-  id: string;
-  kind: "expense" | "transfer";
-  description: string;
-  amount: number;
-  currency: string;
-  fx_rate: number;
-  fx_source: string;
-  amount_base: number;
-  paid_by: string;
-  split_mode: "equal" | "shares" | "exact";
-  date: string;
-  category: string | null;
-  notes: string | null;
-  created_at: string;
-  updated_at: string;
-  created_by: string;
-  deleted_at: string | null;
-}
-
-type SplitRow = {
-  member_id: string;
-  input: number;
-  owed: number;
-}
-
-interface ExpenseSnap {
-  row: ExpenseRow;
-  splits: SplitRow[];
-}
 
 type TokenRow = {
   id: string;
@@ -121,7 +63,7 @@ interface Ctx {
  * Handlers are synchronous on purpose: a write reads and changes state with no `await` in
  * between, so no other request can interleave (see `transact`).
  */
-type Handlers = { [N in OpName]: (args: OpArgs<N>, ctx: Ctx) => unknown };
+type Handlers = { [N in OpName]: (args: OpArgs<N>, ctx: Ctx) => OpResults[N] };
 
 /** Async work a write needs that must not depend on group state, done before the transaction. */
 type Preparers = { [N in OpName]?: () => Promise<unknown> };
@@ -155,8 +97,6 @@ CREATE TABLE idempotency (key TEXT PRIMARY KEY, op TEXT NOT NULL, response TEXT 
 const SPLITS_IN_ORDER = `SELECT s.member_id, s.input, s.owed FROM splits s
   JOIN members m ON m.id = s.member_id WHERE s.expense_id = ? ORDER BY m.position`;
 
-const now = () => new Date().toISOString();
-
 /**
  * The copy of a response kept for idempotent replays. Fields that hold credentials are
  * dropped: secrets are only ever stored as hashes, so a replay can't show them again.
@@ -168,16 +108,16 @@ function redact(result: unknown, fields: readonly string[] | undefined): unknown
   copy.replayed = `This is a repeat of an earlier request; ${fields.join(", ")} was only shown the first time.`;
   return copy;
 }
-const today = () => now().slice(0, 10);
 
 export class GroupDO extends DurableObject<Env> {
   private sql: SqlStorage;
   private changed = false;
-  private fxCache = new Map<string, number>();
+  private fx: FxRates;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.fx = new FxRates(env.FX_API);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -229,9 +169,14 @@ export class GroupDO extends DurableObject<Env> {
     });
   }
 
-  /** Run one operation on behalf of the holder of `secret`. */
+  /**
+   * Run one operation on behalf of the holder of `secret`. The result carries the version
+   * of the group it reflects: for a read, the state it read; for a write, the state that
+   * includes it. Clients compare versions to tell whether what they show is current.
+   */
   async call(secret: string, opName: string, raw: unknown, opts: CallOptions = {}): Promise<Result> {
-    return this.guard(async () => {
+    let version = 0;
+    const r = await this.guard(async () => {
       if (!this.initialized) throw new ApiError(404, "Group not found");
       const token = await this.authenticate(secret);
       if (!isOp(opName)) throw new ApiError(404, `Unknown operation "${opName}"`);
@@ -254,13 +199,14 @@ export class GroupDO extends DurableObject<Env> {
       };
 
       const handler = this.handlers[opName] as (a: unknown, c: Ctx) => unknown;
-      if (!def.write) return handler(args, ctx);
+      if (!def.write) {
+        const data = handler(args, ctx);
+        version = this.version(); // handlers are synchronous: nothing has changed since the read
+        return data;
+      }
 
       ctx.prepared = await this.preparers[opName]?.();
-      const dryRun = args.dry_run === true;
-      const idemKey = dryRun
-        ? undefined
-        : opts.idempotencyKey ?? (args.idempotency_key as string | undefined);
+      const idemKey = opts.idempotencyKey ?? (args.idempotency_key as string | undefined);
       const data = await this.transact(() => {
         // The idempotency check, the write and the stored response commit together.
         if (idemKey) {
@@ -274,11 +220,11 @@ export class GroupDO extends DurableObject<Env> {
             if (hit.op !== opName) {
               throw new ApiError(409, `Idempotency key already used for "${hit.op}"`);
             }
+            version = this.version(); // the first run's changes are in this version too
             return JSON.parse(hit.response);
           }
         }
         const result = handler(args, ctx);
-        if (dryRun) throw new Rollback({ dry_run: true, result });
         if (idemKey) {
           this.sql.exec(
             "INSERT INTO idempotency (key, op, response, at) VALUES (?, ?, ?, ?)",
@@ -288,6 +234,7 @@ export class GroupDO extends DurableObject<Env> {
             now(),
           );
         }
+        version = this.version();
         return result;
       });
       if (this.changed) this.broadcast();
@@ -298,6 +245,7 @@ export class GroupDO extends DurableObject<Env> {
       }
       return data;
     });
+    return r.ok ? { ...r, version } : r;
   }
 
   /**
@@ -314,9 +262,8 @@ export class GroupDO extends DurableObject<Env> {
         return this.ctx.storage.transactionSync(fn);
       } catch (e) {
         this.changed = false;
-        if (e instanceof Rollback) return e.value as T;
         if (e instanceof NeedRate && attempt < 4) {
-          await this.loadRate(e.from, e.to, e.date);
+          await this.fx.load(e.from, e.to, e.date);
           continue;
         }
         throw e;
@@ -362,6 +309,9 @@ export class GroupDO extends DurableObject<Env> {
     }
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
+    // The version now, so the client can tell whether what it loaded before connecting is
+    // current; every change after this is announced by broadcast().
+    pair[1].send(JSON.stringify({ type: "version", version: this.version() }));
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -395,9 +345,13 @@ export class GroupDO extends DurableObject<Env> {
     return t;
   }
 
+  /** The group's version: the seq of its latest log entry. Every change is logged, so it moves on every change. */
+  private version(): number {
+    return this.sql.exec<{ s: number }>("SELECT COALESCE(MAX(seq), 0) AS s FROM log").one().s;
+  }
+
   private broadcast() {
-    const seq = this.sql.exec<{ s: number }>("SELECT MAX(seq) AS s FROM log").one().s;
-    const msg = JSON.stringify({ type: "changed", seq });
+    const msg = JSON.stringify({ type: "version", version: this.version() });
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(msg);
@@ -451,20 +405,6 @@ export class GroupDO extends DurableObject<Env> {
     return this.sql.exec<MemberRow>("SELECT * FROM members ORDER BY position").toArray();
   }
 
-  private resolveMember(ref: string, all = this.members()): MemberRow {
-    const byId = all.find((m) => m.id === ref);
-    if (byId) return byId;
-    const matches = all.filter((m) => m.name.toLowerCase() === ref.trim().toLowerCase());
-    if (matches.length === 1) return matches[0];
-    const names = all.filter((m) => !m.archived).map((m) => m.name);
-    throw new ApiError(
-      400,
-      matches.length
-        ? `"${ref}" matches several members; use the member id`
-        : `No member "${ref}". Members: ${names.join(", ")}`,
-    );
-  }
-
   private writeMember(m: MemberRow) {
     this.sql.exec(
       "INSERT OR REPLACE INTO members (id, name, archived, position, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -500,28 +440,8 @@ export class GroupDO extends DurableObject<Env> {
     return snap;
   }
 
-  /**
-   * Invariants every live expense satisfies, whichever path wrote it. Deleted rows don't
-   * count towards balances, so they aren't checked: anything can always be deleted.
-   */
-  private assertValid({ row, splits }: ExpenseSnap) {
-    if (row.deleted_at) return;
-    const fail = (msg: string): never => {
-      throw new ApiError(400, msg);
-    };
-    if (!(row.amount > 0) || !(row.amount_base > 0)) fail("Amount must be greater than zero");
-    if (splits.length === 0) fail("The split has no members");
-    if (splits.reduce((a, x) => a + x.owed, 0) !== row.amount_base) fail("Split does not add up to the amount");
-    const ids = new Set(this.members().map((m) => m.id));
-    if (!ids.has(row.paid_by) || splits.some((x) => !ids.has(x.member_id))) fail("Unknown member");
-    if (row.kind === "transfer") {
-      if (splits.length !== 1) fail("A transfer has exactly one recipient");
-      if (splits[0].member_id === row.paid_by) fail("A transfer needs two different members");
-    }
-  }
-
   private writeExpense(snap: ExpenseSnap) {
-    this.assertValid(snap);
+    assertValid(snap, this.members());
     const { row, splits } = snap;
     this.sql.exec(
       `INSERT OR REPLACE INTO expenses (id, kind, description, amount, currency, fx_rate, fx_source,
@@ -557,239 +477,15 @@ export class GroupDO extends DurableObject<Env> {
     }
   }
 
-  /** A cached rate, or NeedRate so `transact` loads it and retries. Never awaits. */
-  private fxRate(from: string, to: string, date: string): number {
-    const rate = this.fxCache.get(`${from}${to}${date}`);
-    if (rate === undefined) throw new NeedRate(from, to, date);
-    return rate;
-  }
 
-  /**
-   * Fetch an ECB rate. Only the provider confirming it has no such rate (a 404, or a
-   * well-formed answer without that currency) is the caller's to fix: 400, pass fx_rate.
-   * Every other failure (no connection, 5xx, 403, a body cut off, garbled or holding a rate
-   * that isn't a positive number) is about the
-   * provider, not the expense: 503, so clients keep the write and retry.
-   */
-  private async loadRate(from: string, to: string, date: string): Promise<void> {
-    const day = date >= today() ? "latest" : date;
-    const hint = `pass fx_rate (units of ${to} per 1 ${from})`;
-    const unavailable = (why: string) => new ApiError(503, `The exchange-rate service ${why}; retry later or ${hint}`);
-    const noRate = () => new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
-    let res: Response;
-    let body: unknown;
-    try {
-      // The timeout covers reading the body too.
-      res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (res.status === 404) throw noRate();
-      if (!res.ok) throw unavailable(`returned ${res.status}`);
-      body = await res.json();
-    } catch (e) {
-      throw e instanceof ApiError ? e : unavailable("could not be reached or sent an unreadable response");
-    }
-    const rates = (body as { rates?: unknown } | null)?.rates;
-    if (!rates || typeof rates !== "object") throw unavailable("sent an unexpected response");
-    if (!Object.hasOwn(rates, to)) throw noRate();
-    // A rate that is there but isn't a usable number ("0.9", 0, 1e999) is a broken response.
-    const rate = (rates as Record<string, unknown>)[to];
-    if (typeof rate !== "number" || !Number.isFinite(rate) || !(rate > 0)) {
-      throw unavailable("sent an invalid rate");
-    }
-    this.fxCache.set(`${from}${to}${date}`, rate);
-  }
-
-  /** Validate input and compute the stored form of an expense (new or edited). */
-  private buildExpense(
-    input: {
-      kind?: "expense" | "transfer";
-      description?: string;
-      amount?: string | number;
-      currency?: string;
-      /** null: use the ECB rate, dropping a manual one. */
-      fx_rate?: number | null;
-      paid_by?: string;
-      /** Transfers only: who received the money. */
-      to?: string;
-      split?: SplitInput;
-      date?: string;
-      category?: string | null;
-      notes?: string | null;
-    },
-    ctx: Ctx,
-    existing?: ExpenseSnap,
-  ): ExpenseSnap {
-    const prev = existing?.row;
-    const base = this.base;
-    const all = this.members();
-    const kind = input.kind ?? prev?.kind ?? "expense";
-    const cur = input.currency ?? prev?.currency ?? base;
-    minorUnits(cur);
-    const date = input.date ?? prev?.date ?? today();
-    if (Number.isNaN(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) {
-      throw new ApiError(400, `Invalid date "${date}"`);
-    }
-
-    if (prev && input.currency && input.currency !== prev.currency && input.amount === undefined) {
-      throw new ApiError(400, "Give `amount` too when changing the currency");
-    }
-    const amount = input.amount !== undefined ? parseAmount(input.amount, cur) : prev!.amount;
-    if (!(amount > 0)) throw new ApiError(400, "Amount must be greater than zero");
-
-    let fx_rate = 1;
-    let fx_source = "same";
-    if (cur !== base) {
-      // A manual rate is part of the expense: it stays until the currency changes or the
-      // caller replaces or clears it. An ECB rate is the rate for the date, so it follows it.
-      if (input.fx_rate) {
-        fx_rate = input.fx_rate;
-        fx_source = "manual";
-      } else if (
-        input.fx_rate !== null &&
-        prev &&
-        prev.currency === cur &&
-        (prev.fx_source === "manual" || prev.date === date)
-      ) {
-        fx_rate = prev.fx_rate;
-        fx_source = prev.fx_source;
-      } else {
-        fx_rate = this.fxRate(cur, base, date);
-        fx_source = "ecb";
-      }
-    }
-    const payer = input.paid_by ? this.resolveMember(input.paid_by, all) : null;
-    const paid_by = payer?.id ?? prev?.paid_by;
-    if (!paid_by) throw new ApiError(400, "`paid_by` is required");
-
-    // Normalize the split to [{member_id, input}] where exact inputs are minor units of `cur`.
-    let mode: ExpenseRow["split_mode"];
-    let entries: { member_id: string; input: number }[];
-    const split = input.split;
-    if (kind === "transfer") {
-      if (split) throw new ApiError(400, "A transfer has no split; set `to` to change who received the money");
-      const to = input.to ? this.resolveMember(input.to, all).id : existing?.splits[0]?.member_id;
-      if (!to) throw new ApiError(400, "`to` is required for a transfer");
-      mode = "exact";
-      entries = [{ member_id: to, input: amount }];
-    } else if (input.to) {
-      throw new ApiError(400, "`to` only applies to transfers");
-    } else if (split) {
-      mode = split.mode;
-      const pairs: [string, number][] =
-        split.mode === "equal"
-          ? (split.members ?? all.filter((m) => !m.archived).map((m) => m.id)).map((r) => [r, 1])
-          : split.mode === "shares"
-            ? Object.entries(split.shares)
-            : Object.entries(split.amounts).map(([r, a]) => [r, parseAmount(a, cur)]);
-      const seen = new Set<string>();
-      entries = pairs.map(([ref, value]) => {
-        const m = this.resolveMember(ref, all);
-        if (seen.has(m.id)) throw new ApiError(400, `${m.name} appears twice in the split`);
-        seen.add(m.id);
-        if (value < 0) throw new ApiError(400, `Negative split for ${m.name}`);
-        return { member_id: m.id, input: value };
-      });
-    } else if (existing) {
-      mode = prev!.split_mode;
-      entries = existing.splits.map(({ member_id, input }) => ({ member_id, input }));
-    } else {
-      mode = "equal";
-      entries = all.filter((m) => !m.archived).map((m) => ({ member_id: m.id, input: 1 }));
-    }
-    if (entries.length === 0) throw new ApiError(400, "The split has no members");
-    if (mode === "exact") {
-      const sum = entries.reduce((a, e) => a + e.input, 0);
-      if (sum !== amount) {
-        throw new ApiError(
-          400,
-          `Exact split adds up to ${formatAmount(sum, cur)} but the amount is ${formatAmount(amount, cur)} ${cur}`,
-        );
-      }
-    }
-    const position = new Map(all.map((m) => [m.id, m.position]));
-    entries.sort((a, b) => position.get(a.member_id)! - position.get(b.member_id)!);
-
-    // The converted amount and each person's share are derived once, when the expense's
-    // financial inputs are set, and then kept as stored. If the inputs are unchanged (an
-    // edit to the notes, say), reuse them: recomputing would let a change in rounding or
-    // allocation rules silently rewrite history and everyone's balances.
-    const prevOwed = new Map(existing?.splits.map((x) => [x.member_id, x]) ?? []);
-    const unchanged =
-      !!prev &&
-      prev.amount === amount &&
-      prev.currency === cur &&
-      prev.fx_rate === fx_rate &&
-      prev.split_mode === mode &&
-      entries.length === prevOwed.size &&
-      entries.every((e) => prevOwed.get(e.member_id)?.input === e.input);
-    const amount_base = unchanged ? prev!.amount_base : convert(amount, cur, base, fx_rate);
-    if (amount_base <= 0) throw new ApiError(400, "Amount is too small after currency conversion");
-    const owed = unchanged
-      ? entries.map((e) => prevOwed.get(e.member_id)!.owed)
-      : allocate(
-          amount_base,
-          entries.map((e) => e.input),
-        );
-
-    const at = now();
-    const description = (input.description ?? prev?.description ?? "").trim();
-    if (!description) throw new ApiError(400, "`description` is required");
+  /** What building an expense needs from the group, as it is now. */
+  private writeContext(ctx: Ctx): WriteContext {
     return {
-      row: {
-        id: prev?.id ?? newId("x"),
-        kind,
-        description,
-        amount,
-        currency: cur,
-        fx_rate,
-        fx_source,
-        amount_base,
-        paid_by,
-        split_mode: mode,
-        date,
-        category: input.category !== undefined ? input.category : prev?.category ?? null,
-        notes: input.notes !== undefined ? input.notes : prev?.notes ?? null,
-        created_at: prev?.created_at ?? at,
-        updated_at: at,
-        created_by: prev?.created_by ?? ctx.actor,
-        deleted_at: prev?.deleted_at ?? null,
-      },
-      splits: entries.map((e, i) => ({ ...e, owed: owed[i] })),
-    };
-  }
-
-  private expenseOut({ row, splits }: ExpenseSnap, names = this.nameMap()) {
-    const base = this.base;
-    const member = (id: string) => ({ id, name: names.get(id) ?? "?" });
-    return {
-      id: row.id,
-      kind: row.kind,
-      description: row.description,
-      amount: formatAmount(row.amount, row.currency),
-      currency: row.currency,
-      ...(row.currency !== base && {
-        fx_rate: row.fx_rate,
-        fx_source: row.fx_source,
-        amount_in_group_currency: formatAmount(row.amount_base, base),
-      }),
-      paid_by: member(row.paid_by),
-      split: {
-        mode: row.split_mode,
-        members: splits.map((s) => ({
-          ...member(s.member_id),
-          ...(row.split_mode === "shares" && { shares: s.input }),
-          ...(row.split_mode === "exact" && { amount: formatAmount(s.input, row.currency) }),
-          owes: formatAmount(s.owed, base),
-        })),
-      },
-      date: row.date,
-      category: row.category,
-      notes: row.notes,
-      created_by: row.created_by,
-      created_at: row.created_at,
-      updated_at: row.updated_at,
-      ...(row.deleted_at && { deleted_at: row.deleted_at }),
+      base: this.base,
+      members: this.members(),
+      rate: (from, to, date) => this.fx.get(from, to, date),
+      actor: ctx.actor,
+      at: now(),
     };
   }
 
@@ -797,11 +493,12 @@ export class GroupDO extends DurableObject<Env> {
     return new Map(this.members().map((m) => [m.id, m.name]));
   }
 
-  private describeExpense({ row }: ExpenseSnap, names = this.nameMap()) {
-    const amt = `${formatAmount(row.amount, row.currency)} ${row.currency}`;
-    return row.kind === "transfer"
-      ? `${names.get(row.paid_by)} paid back ${amt}`
-      : `"${row.description}" ${amt} paid by ${names.get(row.paid_by)}`;
+  private present(snap: ExpenseSnap, names = this.nameMap()) {
+    return expenseOut(snap, this.base, names);
+  }
+
+  private describe(snap: ExpenseSnap) {
+    return describeExpense(snap, this.nameMap());
   }
 
   // ---------- balances ----------
@@ -875,7 +572,7 @@ export class GroupDO extends DurableObject<Env> {
     },
 
     update_member: (args, ctx) => {
-      const before = this.resolveMember(args.member);
+      const before = resolveMember(args.member, this.members());
       if (args.name) this.assertUniqueName(args.name, before.id);
       const after: MemberRow = {
         ...before,
@@ -902,7 +599,7 @@ export class GroupDO extends DurableObject<Env> {
         params.push(like, like, like);
       }
       if (args.member) {
-        const m = this.resolveMember(args.member);
+        const m = resolveMember(args.member, this.members());
         where.push(
           "(e.paid_by = ? OR EXISTS (SELECT 1 FROM splits s WHERE s.expense_id = e.id AND s.member_id = ?))",
         );
@@ -924,7 +621,7 @@ export class GroupDO extends DurableObject<Env> {
         .toArray();
       const names = this.nameMap();
       const items = rows.map((row) =>
-        this.expenseOut(
+        this.present(
           {
             row,
             splits: this.sql
@@ -937,22 +634,22 @@ export class GroupDO extends DurableObject<Env> {
       return { total, offset, items };
     },
 
-    get_expense: (args) => this.expenseOut(this.mustLoadExpense(args.id)),
+    get_expense: (args) => this.present(this.mustLoadExpense(args.id)),
 
     add_expense: (args, ctx) => {
-      const snap = this.buildExpense({ ...args, kind: "expense" }, ctx);
+      const snap = buildExpense({ ...args, kind: "expense" }, this.writeContext(ctx));
       this.writeExpense(snap);
-      this.log(ctx.actor, "add_expense", "expense", snap.row.id, `Added ${this.describeExpense(snap)}`, null, snap);
-      return this.expenseOut(snap);
+      this.log(ctx.actor, "add_expense", "expense", snap.row.id, `Added ${this.describe(snap)}`, null, snap);
+      return this.present(snap);
     },
 
     update_expense: (args, ctx) => {
       const before = this.mustLoadExpense(args.id);
       if (before.row.deleted_at) throw new ApiError(409, "This expense is deleted; `undo` its deletion first");
-      const after = this.buildExpense(args, ctx, before);
+      const after = buildExpense(args, this.writeContext(ctx), before);
       this.writeExpense(after);
-      this.log(ctx.actor, "update_expense", "expense", after.row.id, `Edited ${this.describeExpense(after)}`, before, after);
-      return this.expenseOut(after);
+      this.log(ctx.actor, "update_expense", "expense", after.row.id, `Edited ${this.describe(after)}`, before, after);
+      return this.present(after);
     },
 
     delete_expense: (args, ctx) => {
@@ -960,15 +657,15 @@ export class GroupDO extends DurableObject<Env> {
       if (before.row.deleted_at) return { id: args.id, deleted: true };
       const after: ExpenseSnap = { ...before, row: { ...before.row, deleted_at: now() } };
       this.writeExpense(after);
-      const seq = this.log(ctx.actor, "delete_expense", "expense", args.id, `Deleted ${this.describeExpense(before)}`, before, after);
+      const seq = this.log(ctx.actor, "delete_expense", "expense", args.id, `Deleted ${this.describe(before)}`, before, after);
       return { id: args.id, deleted: true, undo_seq: seq };
     },
 
     add_transfer: (args, ctx) => {
       const all = this.members();
-      const from = this.resolveMember(args.from, all);
-      const to = this.resolveMember(args.to, all);
-      const snap = this.buildExpense(
+      const from = resolveMember(args.from, all);
+      const to = resolveMember(args.to, all);
+      const snap = buildExpense(
         {
           kind: "transfer",
           description: args.description || `${from.name} → ${to.name}`,
@@ -979,11 +676,11 @@ export class GroupDO extends DurableObject<Env> {
           to: to.id,
           date: args.date,
         },
-        ctx,
+        this.writeContext(ctx),
       );
       this.writeExpense(snap);
-      this.log(ctx.actor, "add_transfer", "expense", snap.row.id, `Recorded: ${this.describeExpense(snap)} to ${to.name}`, null, snap);
-      return this.expenseOut(snap);
+      this.log(ctx.actor, "add_transfer", "expense", snap.row.id, `Recorded: ${this.describe(snap)} to ${to.name}`, null, snap);
+      return this.present(snap);
     },
 
     get_balances: () => {
@@ -1008,8 +705,9 @@ export class GroupDO extends DurableObject<Env> {
       return {
         currency: base,
         transfers: transfers.map((t) => ({
-          from: { id: t.from, name: names.get(t.from) },
-          to: { id: t.to, name: names.get(t.to) },
+          // settle() only returns ids from `bal`.
+          from: { id: t.from, name: names.get(t.from)! },
+          to: { id: t.to, name: names.get(t.to)! },
           amount: formatAmount(t.amount, base),
         })),
         hint: transfers.length
@@ -1066,7 +764,7 @@ export class GroupDO extends DurableObject<Env> {
         this.writeExpense(target);
         seq = this.log(ctx.actor, "undo", "expense", entry.entity_id, summary, current, target);
       } else if (entry.entity === "member") {
-        const current = this.resolveMember(entry.entity_id!);
+        const current = resolveMember(entry.entity_id!, this.members());
         const target: MemberRow = before ?? { ...current, archived: 1 };
         if (target.name !== current.name) this.assertUniqueName(target.name, target.id);
         this.writeMember(target);

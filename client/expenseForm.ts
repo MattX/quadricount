@@ -1,8 +1,9 @@
 // The expense form as data: its state, the edits it allows, the arguments it sends and the
 // split preview it shows. No React or DOM here, so all of it is unit-tested
 // (test/expense-form.test.ts).
+import type { Expense, Group, Member, SplitMode } from "../src/api-types.ts";
 import { allocate } from "../src/money.ts";
-import type { Expense, Group, Member, SplitMode } from "./types.ts";
+import type { OpInput } from "../src/ops.ts";
 import { fmt, fromMinor, knownCurrency, toMinor, todayISO } from "./util.ts";
 
 export interface Draft {
@@ -67,7 +68,11 @@ export function setRate(d: Draft, fxRate: string): Draft {
 
 const decimalInput = (v: string) => v.trim().replace(",", ".");
 
-export type Args = Record<string, unknown>;
+/**
+ * What the form sends: the fields of `update_expense`. A new expense (`add_expense`) gets the
+ * same fields, with no nulls (those only mean "clear it" on an edit).
+ */
+export type Args = Omit<OpInput<"update_expense">, "id" | "idempotency_key">;
 
 /** The form's contents as operation arguments, or an error message. */
 export function draftArgs(d: Draft, g: Group, members: Member[], isEdit: boolean): { args: Args } | { error: string } {
@@ -113,12 +118,15 @@ export function draftArgs(d: Draft, g: Group, members: Member[], isEdit: boolean
  * which currency, at which rate), so if any of them changed, all of them are sent.
  */
 export function edited(args: Args, opened: Args): Args {
-  const differs = (k: string) => JSON.stringify(args[k]) !== JSON.stringify(opened[k]);
-  const money = ["amount", "currency", "fx_rate", ...((args.split as { mode?: string })?.mode === "exact" ? ["split"] : [])];
+  type K = keyof Args;
+  const differs = (k: K) => JSON.stringify(args[k]) !== JSON.stringify(opened[k]);
+  const money: K[] = ["amount", "currency", "fx_rate", ...(args.split?.mode === "exact" ? (["split"] as const) : [])];
   const moneyChanged = money.some(differs);
   return Object.fromEntries(
     // A null rate (use ECB) is sent only when the user cleared a manual rate.
-    Object.entries(args).filter(([k]) => differs(k) || (moneyChanged && money.includes(k) && args[k] != null)),
+    (Object.keys(args) as K[])
+      .filter((k) => differs(k) || (moneyChanged && money.includes(k) && args[k] != null))
+      .map((k) => [k, args[k]]),
   );
 }
 

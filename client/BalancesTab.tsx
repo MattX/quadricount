@@ -1,21 +1,18 @@
-import { groupOf } from "./api.ts";
 import { TabError } from "./Group.tsx";
 import { useAction } from "./hooks.ts";
-import { usePending, write } from "./outbox.ts";
+import { useUnseen, write } from "./outbox.ts";
 import { useRead } from "./queries.ts";
-import type { Balances, SettleUp } from "./types.ts";
 import { fmt } from "./util.ts";
 
 export function BalancesTab({ token, meId }: { token: string; meId: string | null | undefined }) {
-  const balances = useRead<Balances>(token, "get_balances");
-  const settle = useRead<SettleUp>(token, "settle_up");
+  const balances = useRead(token, "get_balances", {});
+  const settle = useRead(token, "settle_up", {});
   const [busy, run] = useAction();
-  // Suggestions come from the server, which hasn't seen transfers still in the outbox: until
-  // one syncs, and settle-up has been refetched since, its suggestion must not be tapped again.
-  const group = groupOf(token);
-  const queued = usePending().filter((p) => p.group === group && p.op === "add_transfer");
-  const isQueued = (from: string, to: string) =>
-    queued.some((p) => {
+  // A suggestion is only safe to act on when the data it came from includes every payment
+  // recorded so far: none still queued, none sent but newer than this data.
+  const unseen = useUnseen(token, settle.version, "add_transfer");
+  const isUnseen = (from: string, to: string) =>
+    unseen.some((p) => {
       const a = p.args as { from?: string; to?: string };
       return a.from === from && a.to === to;
     });
@@ -56,7 +53,7 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
                 if (!confirm(`Record that ${label}?`)) return;
                 await write(token, "add_transfer", { from: t.from.id, to: t.to.id, amount: t.amount }, label);
               });
-            const waiting = isQueued(t.from.id, t.to.id);
+            const waiting = isUnseen(t.from.id, t.to.id);
             return (
               <li key={`${t.from.id}-${t.to.id}`} className={waiting ? "settle pending" : "settle"}>
                 <span>
@@ -64,7 +61,8 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
                   {waiting && <small> · waiting to sync</small>}
                 </span>
                 <span className="num">{fmt(t.amount, s.currency)}</span>
-                <button disabled={busy || waiting || settle.isFetching} onClick={record}>
+                {/* Behind: someone changed the group since; wait for the new suggestions. */}
+                <button disabled={busy || waiting || settle.behind} onClick={record}>
                   Mark paid
                 </button>
               </li>

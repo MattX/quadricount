@@ -5,9 +5,9 @@ import { forgetGroup, groupEntry, saveGroup, useGroupEntry } from "./groups.ts";
 import { useAction } from "./hooks.ts";
 import { KeySheet } from "./KeySheet.tsx";
 import { write } from "./outbox.ts";
-import { invalidateGroup, useRead } from "./queries.ts";
+import { useRead } from "./queries.ts";
 import { toast } from "./toast.tsx";
-import type { AgentKey, Group, LogEntry, NewKey } from "./types.ts";
+import type { AgentKey, Group, NewKey } from "../src/api-types.ts";
 import { ago } from "./util.ts";
 
 const UNDOABLE = new Set([
@@ -38,9 +38,9 @@ function useFieldForm(field: string, action: (value: string) => Promise<unknown>
 
 export function SettingsTab({ token, g }: { token: string; g: Group }) {
   const entry = useGroupEntry(token);
-  const log = useRead<{ items: LogEntry[] }>(token, "get_log", { limit: 40 });
+  const log = useRead(token, "get_log", { limit: 40 });
   // Agent keys can't list keys: show none rather than an error.
-  const keys = useRead<{ items: AgentKey[] }>(token, "list_keys");
+  const keys = useRead(token, "list_keys", {});
   const [newKey, setNewKey] = useState<NewKey | null>(null);
   const [busy, run] = useAction();
   const shareUrl = `${location.origin}/#/g/${token}`;
@@ -48,8 +48,7 @@ export function SettingsTab({ token, g }: { token: string; g: Group }) {
   const [addingMember, addMember] = useFieldForm("name", (name) => write(token, "add_member", { name }, `Add ${name}`));
   const [renaming, renameGroup] = useFieldForm("name", (name) => write(token, "update_group", { name }, "Rename group"), false);
   const [creatingKey, createKey] = useFieldForm("label", async (label) => {
-    setNewKey(await rpc<NewKey>(token, "create_key", { label }));
-    invalidateGroup(token);
+    setNewKey(await rpc(token, "create_key", { label }));
   });
 
   const renameMember = (id: string, current: string) =>
@@ -67,12 +66,11 @@ export function SettingsTab({ token, g }: { token: string; g: Group }) {
     run(async () => {
       if (!confirm(`Revoke "${k.label}"? Agents using it will stop working.`)) return;
       await rpc(token, "revoke_key", { id: k.id });
-      invalidateGroup(token);
     });
 
   const undo = (seq: number) =>
     run(async () => {
-      const r = await write<{ warning?: string }>(token, "undo", { seq }, "Undo");
+      const r = await write(token, "undo", { seq }, "Undo");
       if (r) toast(r.warning ?? "Undone");
     });
 
