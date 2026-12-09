@@ -565,26 +565,29 @@ export class GroupDO extends DurableObject<Env> {
   }
 
   /**
-   * Fetch an ECB rate. The provider not having one (404) is the caller's to fix: it can pass
-   * fx_rate. The provider being down or slow is ours, and temporary: 503, so clients retry.
+   * Fetch an ECB rate. Only an answer from the provider saying it has no such rate is the
+   * caller's to fix (400: pass fx_rate). Anything else that goes wrong, such as no connection,
+   * a 5xx, or a body cut off or garbled, is temporary and ours: 503, so clients retry.
    */
   private async loadRate(from: string, to: string, date: string): Promise<void> {
     const day = date >= today() ? "latest" : date;
     const hint = `pass fx_rate (units of ${to} per 1 ${from})`;
-    let res: Response;
+    const unavailable = (why: string) => new ApiError(503, `The exchange-rate service ${why}; retry later or ${hint}`);
+    let body: { rates?: Record<string, unknown> };
     try {
-      res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
+      // The timeout covers reading the body too.
+      const res = await fetch(`${this.env.FX_API}/${day}?base=${from}&symbols=${to}`, {
         signal: AbortSignal.timeout(10_000),
       });
-    } catch {
-      throw new ApiError(503, `The exchange-rate service is unreachable; retry later or ${hint}`);
+      if (res.status === 408 || res.status === 429 || res.status >= 500) throw unavailable(`returned ${res.status}`);
+      body = res.ok ? await res.json() : {};
+    } catch (e) {
+      throw e instanceof ApiError ? e : unavailable("could not be reached or sent an unreadable response");
     }
-    if (res.status === 429 || res.status >= 500) {
-      throw new ApiError(503, `The exchange-rate service is unavailable (${res.status}); retry later or ${hint}`);
+    const rate = body?.rates?.[to];
+    if (typeof rate !== "number" || !(rate > 0)) {
+      throw new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
     }
-    const body = res.ok ? ((await res.json().catch(() => ({}))) as { rates?: Record<string, number> }) : {};
-    const rate = body.rates?.[to];
-    if (!rate) throw new ApiError(400, `No published exchange rate for ${from}->${to} on ${date}; ${hint}`);
     this.fxCache.set(`${from}${to}${date}`, rate);
   }
 

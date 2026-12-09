@@ -110,14 +110,22 @@ const retryable = (e) => !(e instanceof ApiError) || e.status === 408 || e.statu
 
 // ---------- outbox: every write, in the order it was made ----------
 //
-// Every write goes through one outbox shared by all tabs, and is sent from it in order, so
-// a change can never overtake an earlier one that is still waiting. Each write is its own
-// IndexedDB record under an auto-increment key: adding and acknowledging are single atomic
+// Every write goes through one outbox shared by all tabs. Writes to a group are sent in the
+// order they were made, so a change can never overtake an earlier one to the same group that
+// is still waiting. Groups don't wait on each other. Each write is its own IndexedDB record
+// under an auto-increment key, indexed by group: adding and acknowledging are single atomic
 // operations (no read-modify-write of a shared list), and key order is the order made.
 
+const groupOf = (token) => token.replace(/^qck_/, "").split(".")[0];
+
 const outboxDB = new Promise((resolve, reject) => {
-  const req = indexedDB.open("qc", 1);
-  req.onupgradeneeded = () => req.result.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true });
+  const req = indexedDB.open("qc", 2);
+  req.onupgradeneeded = () => {
+    const db = req.result;
+    // Version 1 (unreleased builds only) had no group index; start over rather than migrate.
+    if (db.objectStoreNames.contains("outbox")) db.deleteObjectStore("outbox");
+    db.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true }).createIndex("group", "group");
+  };
   req.onsuccess = () => resolve(req.result);
   req.onerror = () => reject(req.error);
 });
@@ -132,7 +140,8 @@ async function outboxTx(mode, fn) {
 }
 const outbox = {
   add: (item) => outboxTx("readwrite", (s) => s.add(item)), // resolves to the new seq
-  first: () => outboxTx("readonly", (s) => s.getAll(null, 1)).then((r) => r[0]),
+  /** The group's oldest waiting write (index entries with equal keys come in seq order). */
+  first: (group) => outboxTx("readonly", (s) => s.index("group").getAll(group, 1)).then((r) => r[0]),
   all: () => outboxTx("readonly", (s) => s.getAll()),
   remove: (seq) => outboxTx("readwrite", (s) => s.delete(seq)),
 };
@@ -152,14 +161,15 @@ outboxChannel.onmessage = syncOutbox;
 const outboxChanged = () => (outboxChannel.postMessage(0), syncOutbox());
 
 /**
- * Write: added to the outbox, then sent along with anything queued before it. Returns the
- * result if it went through now, null if it is waiting (offline, server down) or another
- * tab sent it; throws if the server rejected it.
+ * Write: added to the outbox, then sent along with anything queued before it for the same
+ * group. Returns the result if it went through now, null if it is waiting (offline, server
+ * down) or another tab sent it; throws if the server rejected it.
  */
 async function write(token, op, args, label) {
-  const seq = await outbox.add({ token, op, args, label, idem: uuid(), at: Date.now() });
+  const group = groupOf(token);
+  const seq = await outbox.add({ group, token, op, args, label, idem: uuid(), at: Date.now() });
   outboxChanged();
-  const { done, stalled } = await drain(seq, true);
+  const { done, stalled } = await drain(group, seq, true);
   const own = done.get(seq);
   if (own && "error" in own) throw own.error;
   if (own) return own.result;
@@ -170,22 +180,24 @@ async function write(token, op, args, label) {
 }
 
 /**
- * Send queued writes in order until the outbox is empty or one fails in a way worth
- * retrying, which stops the drain so nothing behind it goes first. One tab drains at a
- * time; write() waits its turn, the periodic flush skips if another tab is at it.
+ * Send a group's queued writes in order until none are left or one fails in a way worth
+ * retrying, which stops the drain so nothing behind it goes first. One tab drains a group
+ * at a time; write() waits its turn, the periodic flush skips if another tab is at it.
  */
-let drainChain = Promise.resolve(); // stands in for the lock in browsers without Web Locks
-function drain(own, wait) {
-  const run = () => replay(own);
+const drainChains = new Map(); // stand in for the locks in browsers without Web Locks
+function drain(group, own, wait) {
+  const run = () => replay(group, own);
   if (navigator.locks) {
-    return navigator.locks.request("qc-outbox", { ifAvailable: !wait }, (lock) => (lock ? run() : { done: new Map() }));
+    return navigator.locks.request(`qc-outbox:${group}`, { ifAvailable: !wait }, (lock) => (lock ? run() : { done: new Map() }));
   }
-  return (drainChain = drainChain.then(run, run));
+  const next = (drainChains.get(group) ?? Promise.resolve()).then(run, run);
+  drainChains.set(group, next);
+  return next;
 }
 
-async function replay(own) {
+async function replay(group, own) {
   const done = new Map();
-  for (let item; (item = await outbox.first()); ) {
+  for (let item; (item = await outbox.first(group)); ) {
     try {
       done.set(item.seq, { result: await rpc(item.token, item.op, item.args, item.idem) });
     } catch (e) {
@@ -199,10 +211,11 @@ async function replay(own) {
   return { done };
 }
 
+/** Retry every group with waiting writes, each independently. */
 async function flush() {
-  if (!(await outbox.first())) return;
-  const { done } = await drain(null, false);
-  if (done.size && view.token) refresh();
+  const groups = new Set((await outbox.all()).map((q) => q.group));
+  const results = await Promise.all([...groups].map((g) => drain(g, null, false)));
+  if (results.some((r) => r.done.size) && view.token) refresh();
 }
 
 function updateBanner() {
