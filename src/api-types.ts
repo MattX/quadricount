@@ -106,9 +106,23 @@ export interface NewKey {
   note: string;
 }
 
+/**
+ * The whole group as of one version: everything the PWA shows except the log and keys.
+ * Writes can return it too (see `X-Snapshot` in src/index.ts), read in the same
+ * transaction, so a client goes straight from "waiting to sync" to showing the write.
+ */
+export interface Snapshot {
+  group: Group;
+  balances: Balances;
+  settle_up: SettleUp;
+  /** Every expense and transfer that isn't deleted, newest first. */
+  expenses: Expense[];
+}
+
 /** Every operation's result. */
 export interface OpResults {
   get_group: Group;
+  get_snapshot: Snapshot;
   update_group: Group;
   add_member: MemberInfo;
   update_member: MemberInfo;

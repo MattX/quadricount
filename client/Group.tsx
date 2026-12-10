@@ -4,8 +4,8 @@ import { BalancesTab } from "./BalancesTab.tsx";
 import { ExpensesTab } from "./ExpensesTab.tsx";
 import { saveGroup, useGroupEntry } from "./groups.ts";
 import { useLiveUpdates } from "./live.ts";
-import { useRead } from "./queries.ts";
 import { SettingsTab } from "./SettingsTab.tsx";
+import { useOpenGroup, useSnapshot } from "./store.ts";
 import { fmt } from "./util.ts";
 
 export type Tab = "expenses" | "balances" | "settings";
@@ -17,10 +17,12 @@ const TABS: [Tab, string][] = [
 ];
 
 export function Group({ token, tab }: { token: string; tab: Tab }) {
+  useOpenGroup(token);
   useLiveUpdates(token);
   const entry = useGroupEntry(token);
   const meId = entry?.meId;
-  const { data: g, error } = useRead(token, "get_group", {});
+  const { data: snap, error, behind } = useSnapshot(token);
+  const g = snap?.group;
   // Search stays put while switching tabs within this group.
   const [q, setQ] = useState("");
 
@@ -54,15 +56,15 @@ export function Group({ token, tab }: { token: string; tab: Tab }) {
         ))}
       </nav>
       <section className="page">
-        {error && <p className="error">{readError(error)}</p>}
-        {!g ? (
+        {!!error && <p className="error">{readError(error)}</p>}
+        {!snap ? (
           !error && <p className="empty">Loading…</p>
         ) : tab === "balances" ? (
-          <BalancesTab token={token} meId={meId} />
+          <BalancesTab token={token} snap={snap} behind={behind} meId={meId} />
         ) : tab === "settings" ? (
-          <SettingsTab token={token} g={g} />
+          <SettingsTab token={token} g={snap.group} />
         ) : (
-          <ExpensesTab token={token} g={g} q={q} setQ={setQ} />
+          <ExpensesTab token={token} snap={snap} q={q} setQ={setQ} />
         )}
       </section>
     </>
@@ -71,7 +73,7 @@ export function Group({ token, tab }: { token: string; tab: Tab }) {
 
 /** A tab's own load error, unless the group itself failed to load (already shown). */
 export function TabError({ error, token }: { error: unknown; token: string }) {
-  const { error: groupError } = useRead(token, "get_group", {});
+  const { error: groupError } = useSnapshot(token);
   if (!error || groupError) return null;
   return <p className="error">{readError(error)}</p>;
 }

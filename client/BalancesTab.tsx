@@ -1,30 +1,31 @@
-import { TabError } from "./Group.tsx";
+import type { Snapshot } from "../src/api-types.ts";
 import { useAction } from "./hooks.ts";
-import { useUnseen, write } from "./outbox.ts";
-import { useRead } from "./queries.ts";
+import { useQueued, write } from "./outbox.ts";
 import { fmt } from "./util.ts";
 
-export function BalancesTab({ token, meId }: { token: string; meId: string | null | undefined }) {
-  const balances = useRead(token, "get_balances", {});
-  const settle = useRead(token, "settle_up", {});
+interface Props {
+  token: string;
+  snap: Snapshot;
+  /** The group has changed since the snapshot: its suggestions may already be paid. */
+  behind: boolean;
+  meId: string | null | undefined;
+}
+
+export function BalancesTab({ token, snap, behind, meId }: Props) {
   const [busy, run] = useAction();
-  // A suggestion is only safe to act on when the data it came from includes every payment
-  // recorded so far: none still queued, none sent but newer than this data.
-  const unseen = useUnseen(token, settle.version, "add_transfer");
-  const isUnseen = (from: string, to: string) =>
-    unseen.some((p) => {
+  // A suggestion is only safe to act on when the snapshot includes every payment recorded so
+  // far. A payment that went through comes with a snapshot that has it; one still queued doesn't.
+  const queued = useQueued(token, "add_transfer");
+  const isQueued = (from: string, to: string) =>
+    queued.some((p) => {
       const a = p.args as { from?: string; to?: string };
       return a.from === from && a.to === to;
     });
-  const b = balances.data;
-  const s = settle.data;
-  const error = balances.error ?? settle.error;
-  if (!b || !s) return error ? <TabError error={error} token={token} /> : <p className="empty">Loading…</p>;
+  const { balances: b, settle_up: s } = snap;
 
   const max = Math.max(...b.members.map((m) => Math.abs(Number(m.balance))), 0.01);
   return (
     <>
-      <TabError error={error} token={token} />
       <ul className="balances card">
         {b.members.map((m) => {
           const v = Number(m.balance);
@@ -55,7 +56,7 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
                 const args = { from: t.from.id, to: t.to.id, amount: t.amount, expect_balances: t.expect_balances };
                 await write(token, "add_transfer", args, label);
               });
-            const waiting = isUnseen(t.from.id, t.to.id);
+            const waiting = isQueued(t.from.id, t.to.id);
             return (
               <li key={`${t.from.id}-${t.to.id}`} className={waiting ? "settle pending" : "settle"}>
                 <span>
@@ -64,7 +65,7 @@ export function BalancesTab({ token, meId }: { token: string; meId: string | nul
                 </span>
                 <span className="num">{fmt(t.amount, s.currency)}</span>
                 {/* Behind: someone changed the group since; wait for the new suggestions. */}
-                <button disabled={busy || waiting || settle.behind} onClick={record}>
+                <button disabled={busy || waiting || behind} onClick={record}>
                   Mark paid
                 </button>
               </li>

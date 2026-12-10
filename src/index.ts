@@ -16,7 +16,7 @@ const app = new Hono<{ Bindings: Env }>();
 
 const corsMw = cors({
   origin: "*",
-  allowHeaders: ["Authorization", "Content-Type", "Idempotency-Key", "X-Actor", "Mcp-Session-Id", "Mcp-Protocol-Version"],
+  allowHeaders: ["Authorization", "Content-Type", "Idempotency-Key", "X-Actor", "X-Snapshot", "Mcp-Session-Id", "Mcp-Protocol-Version"],
   allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
   exposeHeaders: ["X-Group-Version"],
 });
@@ -27,7 +27,11 @@ app.use("/mcp/*", corsMw);
 const stubFor = (env: Env, gid: string) => env.GROUP.get(env.GROUP.idFromName(gid));
 const bearer = (c: C) => c.req.header("Authorization")?.replace(/^Bearer\s+/i, "");
 
-/** Run an operation for the token in the Authorization header and reply with JSON. */
+/**
+ * Run an operation for the token in the Authorization header and reply with JSON. With
+ * `X-Snapshot: 1`, a success replies `{result, snapshot}`: the group as of the result (the PWA
+ * sends it on writes, so it never has to wait for a refetch to show one).
+ */
 async function run(c: C, op: OpName, args: unknown): Promise<Response> {
   const token = parseToken(bearer(c));
   if (!token) {
@@ -38,9 +42,11 @@ async function run(c: C, op: OpName, args: unknown): Promise<Response> {
     idempotencyKey: c.req.header("Idempotency-Key"),
     actor: decodeActor(c.req.header("X-Actor")),
     origin: new URL(c.req.url).origin,
+    snapshot: c.req.header("X-Snapshot") === "1",
   })) as unknown as Result;
   // The group version this response reflects; see GroupDO.call.
   if (r.version !== undefined) c.header("X-Group-Version", String(r.version));
+  if (r.ok && r.snapshot) return c.json({ result: r.data, snapshot: r.snapshot });
   return r.ok
     ? c.json(r.data as object)
     : c.json({ error: r.error, details: r.details }, r.status as ContentfulStatusCode);

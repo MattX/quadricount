@@ -156,10 +156,21 @@ await step("offline: a new expense waits in the outbox, then syncs when back onl
   await sheet().waitFor({ state: "detached" });
   await page.locator(".row.pending", { hasText: "Croissants" }).waitFor();
   await page.locator("#banner", { hasText: "1 change waiting to sync" }).waitFor();
+  // While it syncs, it never disappears: it is waiting, or in the list, even when fetching
+  // the group again is slow.
+  await page.route("**/api/rpc/get_snapshot", async (r) => (await new Promise((t) => setTimeout(t, 1000)), r.continue()));
+  await page.evaluate(() => {
+    const shown = () => [...document.querySelectorAll(".row .title")].some((t) => t.textContent === "Croissants");
+    window.gap = false;
+    window.watch = new MutationObserver(() => shown() || (window.gap = true));
+    window.watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
   await ctx.setOffline(false);
-  await page.locator(".row .title", { hasText: "Croissants" }).waitFor({ timeout: 15000 });
+  await page.locator(".row:not(.pending) .title", { hasText: "Croissants" }).waitFor({ timeout: 15000 });
   await page.locator(".row.pending").waitFor({ state: "detached" });
   await page.locator("#banner").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => (window.watch.disconnect(), window.gap)), false, "the expense vanished while syncing");
+  await page.unrouteAll({ behavior: "wait" }); // lets a refresh still held go through
 });
 
 await step("offline: a queued Mark paid can't be tapped again, and syncs once", async () => {
@@ -233,8 +244,8 @@ await step("a change made before the live connection opens shows up, even if the
   let firstList = true;
   let listRead;
   const listWasRead = new Promise((r) => (listRead = r));
-  // The first list request reads the group now, and its answer is held back.
-  await page.route("**/api/rpc/list_expenses", async (r) => {
+  // The first snapshot request reads the group now, and its answer is held back.
+  await page.route("**/api/rpc/get_snapshot", async (r) => {
     if (!firstList) return r.continue();
     firstList = false;
     const response = await r.fetch();
@@ -253,7 +264,7 @@ await step("a change made before the live connection opens shows up, even if the
   // ...and only then does the first answer, from before the expense, arrive.
   releaseList();
   await page.locator(".row .title", { hasText: "Late pizza" }).waitFor({ timeout: 10000 });
-  await page.unroute("**/api/rpc/list_expenses");
+  await page.unroute("**/api/rpc/get_snapshot");
   await page.unroute("**/api/ws-ticket");
 });
 
@@ -305,10 +316,10 @@ await step("settle-up recovers from a failed refresh when the live connection co
   await page.reload();
   await page.click(".tabs a:has-text('Balances')");
   await page.locator(".settle").first().waitFor();
-  // A change is announced, and the settle-up refresh it causes is lost.
-  tolerated.push("/api/rpc/settle_up");
-  await page.route("**/api/rpc/settle_up", (r) => r.abort(), { times: 1 });
-  const dropped = page.waitForEvent("requestfailed", (r) => r.url().includes("settle_up"));
+  // A change is announced, and the refresh it causes is lost.
+  tolerated.push("/api/rpc/get_snapshot");
+  await page.route("**/api/rpc/get_snapshot", (r) => r.abort(), { times: 1 });
+  const dropped = page.waitForEvent("requestfailed", (r) => r.url().includes("get_snapshot"));
   await api("add_expense", { description: "Ferry", amount: "17", paid_by: "Alice" });
   await dropped;
   // The live connection drops and comes back, announcing the version again.

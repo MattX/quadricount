@@ -6,16 +6,16 @@
 // under an auto-increment key, indexed by group: adding and acknowledging are single atomic
 // operations (no read-modify-write of a shared list), and key order is the order made.
 //
-// This is plain code, not React state: components subscribe with usePending() (what is
-// queued) and useUnseen() (what a view's data doesn't include yet). A write that goes through
-// is given a group version, which refreshes the group's views (see versions.ts).
+// This is plain code, not React state: components subscribe with usePending(). A write that
+// goes through comes back with the group's snapshot that includes it, which is shown before
+// the write leaves the queue, so it is always visible as one or the other (see store.ts).
 import { useSyncExternalStore } from "react";
-import type { OpResult } from "../src/api-types.ts";
+import type { OpResult, Snapshot } from "../src/api-types.ts";
 import type { OpInput, OpName } from "../src/ops.ts";
-import { ApiError, groupOf, retryable, send } from "./api.ts";
+import { ApiError, groupOf, retryable } from "./api.ts";
+import { applySnapshot, call } from "./store.ts";
 import { toast } from "./toast.tsx";
 import { uuid } from "./util.ts";
-import { sawVersion } from "./versions.ts";
 
 export interface OutboxItem {
   seq: number;
@@ -65,60 +65,34 @@ const outbox = {
   remove: (seq: number) => outboxTx("readwrite", (s) => s.delete(seq)),
 };
 
-// ---------- what views don't show yet; kept current across tabs ----------
-//
-// A view's data doesn't include a write while it is queued, nor after it goes through until
-// the data reaches the version the server gave it. Dropping a write from this list as soon as
-// the server acknowledged it would leave a moment where neither the list nor the data shows
-// it, and an action built on that data (Mark paid) could repeat it.
+// ---------- what is queued, kept current across tabs ----------
 
-/** A write that went through, with the group version that includes it. */
-interface Sent extends OutboxItem {
-  version: number;
-}
-
-let state: { queued: OutboxItem[]; sent: Sent[] } = { queued: [], sent: [] };
+let queued: OutboxItem[] = [];
 const listeners = new Set<() => void>();
-const set = (next: Partial<typeof state>) => {
-  state = { ...state, ...next };
-  listeners.forEach((l) => l());
-};
+const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
 
 export async function syncOutbox() {
-  set({ queued: await outbox.all() });
+  queued = await outbox.all();
+  listeners.forEach((l) => l());
 }
 
-function noteSent(item: Sent) {
-  // Views catch up within moments; the cap only bounds memory.
-  set({ sent: [...state.sent.filter((s) => s.seq !== item.seq), item].slice(-100) });
-}
-
-// Other tabs hear about sent writes (with their version) and queue changes.
+// Other tabs hear about queue changes, and get the snapshot a write came back with before
+// they hear it left the queue (one channel, so in that order).
+type Message = { group: string; version: number; snapshot: Snapshot } | null;
 const channel = new BroadcastChannel("qc-outbox");
-channel.onmessage = (e: MessageEvent<Sent | null>) => {
-  if (e.data) {
-    noteSent(e.data);
-    sawVersion(e.data.group, e.data.version);
-  }
-  syncOutbox();
+channel.onmessage = (e: MessageEvent<Message>) => {
+  if (e.data) applySnapshot(e.data.group, e.data.snapshot, e.data.version, false);
+  else syncOutbox();
 };
 const outboxChanged = () => (channel.postMessage(null), syncOutbox());
 
-const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
-
 /** Every write waiting to be sent, all groups. */
-export const usePending = () => useSyncExternalStore(subscribe, () => state.queued);
+export const usePending = () => useSyncExternalStore(subscribe, () => queued);
 
-/**
- * The writes to the token's group that data at `version` doesn't include: still queued, or
- * sent and given a later version. `op` narrows them to one operation.
- */
-export function useUnseen(token: string, version: number | undefined, op?: OpName): OutboxItem[] {
-  const { queued, sent } = useSyncExternalStore(subscribe, () => state);
+/** The writes to the token's group still waiting to be sent; `op` narrows them to one operation. */
+export function useQueued(token: string, op?: OpName): OutboxItem[] {
   const group = groupOf(token);
-  const stillQueued = new Set(queued.map((q) => q.seq));
-  const unseen = sent.filter((s) => !stillQueued.has(s.seq) && !(version !== undefined && version >= s.version));
-  return [...unseen, ...queued].filter((p) => p.group === group && (!op || p.op === op));
+  return usePending().filter((p) => p.group === group && (!op || p.op === op));
 }
 
 // ---------- sending ----------
@@ -152,31 +126,20 @@ export async function write<N extends OpName>(
  * retrying, which stops the drain so nothing behind it goes first. One tab drains a group
  * at a time; write() waits its turn, the periodic flush skips if another tab is at it.
  */
-const drainChains = new Map<string, Promise<DrainResult>>(); // stand-in for Web Locks where missing
 function drain(group: string, own: number | null, wait: boolean): Promise<DrainResult> {
-  const run = () => replay(group, own);
-  if (navigator.locks) {
-    return navigator.locks.request(`qc-outbox:${group}`, { ifAvailable: !wait }, (lock) =>
-      lock ? run() : { done: new Map() },
-    );
-  }
-  const next = (drainChains.get(group) ?? Promise.resolve()).then(run, run);
-  drainChains.set(group, next);
-  return next;
+  return navigator.locks.request(`qc-outbox:${group}`, { ifAvailable: !wait }, (lock) =>
+    lock ? replay(group, own) : { done: new Map() },
+  );
 }
 
 async function replay(group: string, own: number | null): Promise<DrainResult> {
   const done: Done = new Map();
   for (let item; (item = await outbox.first(group)); ) {
     try {
-      const r = await send(item.token, item.op, item.args, item.idem);
+      // call() shows the snapshot that comes back before the write leaves the queue.
+      const r = await call(item.token, item.op, item.args, { idem: item.idem, snapshot: true });
       done.set(item.seq, { result: r.data });
-      // Noted before it leaves the queue, so views never lose sight of it.
-      if (Number.isFinite(r.version)) {
-        const sent = { ...item, version: r.version };
-        noteSent(sent);
-        channel.postMessage(sent);
-      }
+      if (r.snapshot) channel.postMessage({ group, version: r.version, snapshot: r.snapshot });
     } catch (e) {
       if (retryable(e)) return { done, stalled: e }; // kept, with its idempotency key
       done.set(item.seq, { error: e });

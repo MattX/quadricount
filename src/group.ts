@@ -2,7 +2,7 @@
 // to a group are serialized and consistent. Every operation goes through `call`.
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
-import type { OpResults } from "./api-types.ts";
+import type { OpResults, Snapshot } from "./api-types.ts";
 import { ApiError } from "./errors.ts";
 import { FxRates, NeedRate } from "./fx.ts";
 import {
@@ -22,9 +22,12 @@ import { OPS, isOp, type OpArgs, type OpName } from "./ops.ts";
 import { now } from "./time.ts";
 import { hashSecret, newId, newSecret } from "./tokens.ts";
 
-/** `version`: the group's version (its latest log seq) that the result reflects. */
+/**
+ * `version`: the group's version (its latest log seq) that the result reflects.
+ * `snapshot`: the group as of that version, when the caller asked for it.
+ */
 export type Result<T = unknown> =
-  | { ok: true; data: T; version?: number }
+  | { ok: true; data: T; version?: number; snapshot?: Snapshot }
   | { ok: false; status: number; error: string; details?: unknown; version?: number };
 
 export interface CallOptions {
@@ -33,6 +36,8 @@ export interface CallOptions {
   actor?: string;
   /** Public origin of the Worker, used to build URLs in responses. */
   origin?: string;
+  /** Also return the group's snapshot, read along with the result (in a write's transaction). */
+  snapshot?: boolean;
 }
 
 export const createGroupInput = z.object({
@@ -178,6 +183,7 @@ export class GroupDO extends DurableObject<Env> {
    */
   async call(secret: string, opName: string, raw: unknown, opts: CallOptions = {}): Promise<Result> {
     let version: number | undefined;
+    let snapshot: Snapshot | undefined;
     let authenticated = false;
     const r = await this.guard(async () => {
       if (!this.initialized) throw new ApiError(404, "Group not found");
@@ -203,9 +209,14 @@ export class GroupDO extends DurableObject<Env> {
       };
 
       const handler = this.handlers[opName] as (a: unknown, c: Ctx) => unknown;
+      // Handlers are synchronous, so nothing changes between a result and what this reads.
+      const seen = () => {
+        version = this.version();
+        if (opts.snapshot) snapshot = this.handlers.get_snapshot({}, ctx);
+      };
       if (!def.write) {
         const data = handler(args, ctx);
-        version = this.version(); // handlers are synchronous: nothing has changed since the read
+        seen();
         return data;
       }
 
@@ -224,7 +235,7 @@ export class GroupDO extends DurableObject<Env> {
             if (hit.op !== opName) {
               throw new ApiError(409, `Idempotency key already used for "${hit.op}"`);
             }
-            version = this.version(); // the first run's changes are in this version too
+            seen(); // the first run's changes are in this version too
             return JSON.parse(hit.response);
           }
         }
@@ -238,7 +249,7 @@ export class GroupDO extends DurableObject<Env> {
             now(),
           );
         }
-        version = this.version();
+        seen();
         return result;
       });
       if (this.changed) this.broadcast();
@@ -249,7 +260,7 @@ export class GroupDO extends DurableObject<Env> {
       }
       return data;
     });
-    if (r.ok) return { ...r, version };
+    if (r.ok) return { ...r, version, snapshot };
     return authenticated ? { ...r, version: this.version() } : r;
   }
 
@@ -552,6 +563,13 @@ export class GroupDO extends DurableObject<Env> {
         total_spent: formatAmount(stats.total, base),
       };
     },
+
+    get_snapshot: (_, ctx) => ({
+      group: this.handlers.get_group({}, ctx),
+      balances: this.handlers.get_balances({}, ctx),
+      settle_up: this.handlers.settle_up({}, ctx),
+      expenses: this.handlers.list_expenses({ limit: Number.MAX_SAFE_INTEGER }, ctx).items,
+    }),
 
     update_group: (args, ctx) => {
       const before = { name: this.meta("name"), currency: this.base };

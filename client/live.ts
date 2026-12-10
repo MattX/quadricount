@@ -1,9 +1,9 @@
 // Live updates: while a group is open, a WebSocket tells us the group's version when it
-// connects and after every change. A version newer than what views show refreshes them
-// (versions.ts), so a change made before the socket connected is caught too.
+// connects and after every change. A version newer than the snapshot shown refreshes it
+// (store.ts), so a change made before the socket connected is caught too.
 import { useEffect } from "react";
 import { groupOf } from "./api.ts";
-import { sawVersion } from "./versions.ts";
+import { sawVersion } from "./store.ts";
 
 export function useLiveUpdates(token: string) {
   useEffect(() => {

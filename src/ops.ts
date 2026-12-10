@@ -92,6 +92,12 @@ export const OPS = {
     input: z.strictObject({}),
     write: false,
   }),
+  get_snapshot: op({
+    description:
+      "Everything at once, as of one version: the group, balances, settle-up suggestions and every expense that isn't deleted.",
+    input: z.strictObject({}),
+    write: false,
+  }),
   update_group: op({
     description: "Rename the group, or change its currency (only while it has no expenses).",
     input: z.strictObject({

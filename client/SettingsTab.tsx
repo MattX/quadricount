@@ -1,11 +1,10 @@
 import { useState, type FormEvent } from "react";
-import { rpc } from "./api.ts";
 import { TabError } from "./Group.tsx";
 import { forgetGroup, groupEntry, saveGroup, useGroupEntry } from "./groups.ts";
 import { useAction } from "./hooks.ts";
 import { KeySheet } from "./KeySheet.tsx";
 import { write } from "./outbox.ts";
-import { useRead } from "./queries.ts";
+import { rpc, useGroupRead } from "./store.ts";
 import { toast } from "./toast.tsx";
 import type { AgentKey, Group, NewKey } from "../src/api-types.ts";
 import { ago } from "./util.ts";
@@ -38,9 +37,9 @@ function useFieldForm(field: string, action: (value: string) => Promise<unknown>
 
 export function SettingsTab({ token, g }: { token: string; g: Group }) {
   const entry = useGroupEntry(token);
-  const log = useRead(token, "get_log", { limit: 40 });
+  const log = useGroupRead(token, "get_log", { limit: 40 });
   // Agent keys can't list keys: show none rather than an error.
-  const keys = useRead(token, "list_keys", {});
+  const keys = useGroupRead(token, "list_keys", {});
   const [newKey, setNewKey] = useState<NewKey | null>(null);
   const [busy, run] = useAction();
   const shareUrl = `${location.origin}/#/g/${token}`;

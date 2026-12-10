@@ -13,7 +13,6 @@
     "e2e": "node scripts/e2e.mjs"
   },
   "dependencies": {
-    "@tanstack/react-query": "^5.108.7",
     "hono": "^5.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

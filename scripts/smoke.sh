@@ -54,6 +54,15 @@ expect "idempotent retry returns the same expense" ".id == $(echo "$A" | jq .id)
 R=$(api GET '/api/expenses?q=Groceries')
 expect "idempotent retry wrote once" '.total == 1' "$R"
 
+echo "Snapshots"
+R=$(api POST /api/rpc/get_snapshot '{}')
+expect "a snapshot has the group, balances, settle-up and every expense" \
+  '.group.members and .balances.members and .settle_up.transfers and (.expenses | length) == .group.expense_count' "$R"
+R=$(api POST /api/rpc/add_expense '{"description":"Bread","amount":"3","paid_by":"Bob"}' -H "X-Snapshot: 1")
+expect "a write with X-Snapshot returns the snapshot that includes it" \
+  '.result.id as $id | any(.snapshot.expenses[]; .id == $id)' "$R"
+api DELETE "/api/expenses/$(echo "$R" | jq -r .result.id)" >/dev/null
+
 echo "Balances"
 R=$(api GET /api/balances)
 expect "balances sum to zero" '([.members[].balance | tonumber] | add | . * 100 | round) == 0' "$R"
